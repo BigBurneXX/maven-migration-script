@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.1.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.1.0 https://maven.apache.org/xsd/maven-4.1.0.xsd">
+    <modelVersion>4.1.0</modelVersion>
+    <parent/>
+    <artifactId>pc-child</artifactId>
+    <description>Signature level ${signature.level}</description>
+    <properties>
+        <!-- this module's sources are UTF-8, unlike the parent default -->
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+    <profiles>
+        <profile>
+            <id>old-tests</id>
+            <properties>
+                <maven.compiler.testRelease>21</maven.compiler.testRelease>
+            </properties>
+        </profile>
+    </profiles>
+</project>

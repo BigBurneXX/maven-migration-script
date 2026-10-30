@@ -1,0 +1,1 @@
+The input already uses POM model 4.1.0, which Maven 3 cannot read.
