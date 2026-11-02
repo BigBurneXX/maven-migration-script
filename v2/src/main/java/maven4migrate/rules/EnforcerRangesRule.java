@@ -23,7 +23,8 @@ import maven4migrate.xml.XmlElement;
  *
  * <p>Fix: the upper bound of the last range becomes {@code 5)} for Maven and unbounded for Java. Plain minimum
  * versions that exclude the target, ranges whose lower bound is above the target, and values with expressions are
- * reported instead.
+ * reported instead. Expressions are first resolved with the project's properties (as Maven interpolates plugin
+ * configuration, S11g); only values that stay unresolved or resolve to an excluding range are reported.
  */
 public final class EnforcerRangesRule implements Rule {
 
@@ -31,7 +32,7 @@ public final class EnforcerRangesRule implements Rule {
             "enforcer-ranges",
             "Widen requireMavenVersion/requireJavaVersion ranges that exclude the targets",
             "An enforcer range with an upper bound below Maven 4 (or the target Java) fails every build",
-            "S5, S11a (EnforcerVersionRangeStrategy)");
+            "S5, S11a (EnforcerVersionRangeStrategy), S11g (DefaultModelInterpolator)");
 
     @Override
     public RuleInfo info() {
@@ -48,7 +49,7 @@ public final class EnforcerRangesRule implements Rule {
                         .filter(e -> e.name().equals("requireMavenVersion")
                                 || e.name().equals("requireJavaVersion"))
                         .forEach(rule -> rule.child("version")
-                                .ifPresent(version -> widen(pom, rule, version, settings, editor, plan)));
+                                .ifPresent(version -> widen(project, pom, rule, version, settings, editor, plan)));
             }
             if (!editor.isEmpty()) {
                 plan.pomText(pom, editor.apply());
@@ -58,6 +59,7 @@ public final class EnforcerRangesRule implements Rule {
     }
 
     private static void widen(
+            ProjectSnapshot project,
             PomFile pom,
             XmlElement rule,
             XmlElement version,
@@ -68,7 +70,9 @@ public final class EnforcerRangesRule implements Rule {
         String target = maven ? "Maven " + settings.mavenVersion() : "Java " + settings.javaVersion();
         String probe = maven ? settings.mavenVersion() : String.valueOf(settings.javaVersion());
         String specification = version.text();
-        Optional<VersionRange> range = VersionRange.parse(specification);
+        // Maven interpolates plugin configuration with the project's properties before the enforcer sees it.
+        String resolved = project.index().resolve(pom, specification);
+        Optional<VersionRange> range = VersionRange.parse(resolved);
         if (range.isEmpty()) {
             if (!specification.isEmpty()) {
                 plan.warning(
@@ -77,10 +81,14 @@ public final class EnforcerRangesRule implements Rule {
             }
             return;
         }
-        boolean allowed = maven
-                ? range.get().contains(settings.mavenVersion()) && range.get().contains(settings.mavenReleaseVersion())
-                : range.get().contains(probe);
-        if (allowed) {
+        if (allows(range.get(), maven, settings)) {
+            return;
+        }
+        if (!resolved.equals(specification)) {
+            plan.warning(
+                    pom.display(),
+                    rule.name() + " '" + specification + "' resolves to '" + resolved + "', which excludes " + target
+                            + "; change the property it uses");
             return;
         }
         if (range.get().isPlainMinimum()) {
@@ -100,5 +108,12 @@ public final class EnforcerRangesRule implements Rule {
                 maven ? range.get().withLastUpperBound("5", false) : range.get().withLastUpperBound("", false);
         editor.setTrimmedText(version, widened);
         plan.change(pom.display(), rule.name() + " " + specification + " -> " + widened + " (excluded " + target + ")");
+    }
+
+    /** Whether the range contains the target Maven (RC and GA) or Java version. */
+    private static boolean allows(VersionRange range, boolean maven, Settings settings) {
+        return maven
+                ? range.contains(settings.mavenVersion()) && range.contains(settings.mavenReleaseVersion())
+                : range.contains(String.valueOf(settings.javaVersion()));
     }
 }

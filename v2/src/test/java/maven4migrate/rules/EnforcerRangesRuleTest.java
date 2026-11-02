@@ -27,6 +27,40 @@ class EnforcerRangesRuleTest {
     }
 
     @Test
+    void evaluatesVersionsDefinedByProjectProperties() {
+        Outcome result = TestProject.create()
+                .file(
+                        "pom.xml",
+                        enforcer("<requireJavaVersion><version>${jdk}</version></requireJavaVersion>")
+                                .replace("<build>", "<properties><jdk>21</jdk></properties><build>"))
+                .run(new EnforcerRangesRule());
+        assertEquals(0, result.warnings().size());
+        assertEquals(0, result.changes().size());
+    }
+
+    @Test
+    void reportsPropertyVersionsThatExcludeTheTarget() {
+        Outcome result = TestProject.create()
+                .file(
+                        "pom.xml",
+                        enforcer("<requireMavenVersion><version>${range}</version></requireMavenVersion>")
+                                .replace("<build>", "<properties><range>[3.6,4)</range></properties><build>"))
+                .run(new EnforcerRangesRule());
+        assertEquals(1, result.warnings().size());
+        assertTrue(result.warnings().get(0).contains("resolves to '[3.6,4)'"));
+        assertTrue(result.text("pom.xml").contains("<version>${range}</version>"));
+    }
+
+    @Test
+    void stillReportsUndefinedProperties() {
+        Outcome result = TestProject.create()
+                .file("pom.xml", enforcer("<requireJavaVersion><version>${undefined}</version></requireJavaVersion>"))
+                .run(new EnforcerRangesRule());
+        assertEquals(1, result.warnings().size());
+        assertTrue(result.warnings().get(0).contains("cannot evaluate"));
+    }
+
+    @Test
     void reportsPlainMinimumAboveTheTarget() {
         Outcome result = TestProject.create()
                 .file("pom.xml", enforcer("<requireMavenVersion><version>4.1</version></requireMavenVersion>"))

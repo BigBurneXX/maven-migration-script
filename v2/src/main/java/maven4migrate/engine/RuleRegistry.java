@@ -26,6 +26,7 @@ import maven4migrate.rules.MavenConfigRule;
 import maven4migrate.rules.MavenPropertiesFileRule;
 import maven4migrate.rules.MavenWrapperRule;
 import maven4migrate.rules.ModelVersionRule;
+import maven4migrate.rules.NoHttpAllowlistRule;
 import maven4migrate.rules.ParentInferenceRule;
 import maven4migrate.rules.ParentRelativePathRule;
 import maven4migrate.rules.PhaseAliasesRule;
@@ -50,6 +51,7 @@ import maven4migrate.rules.UnresolvedParentCheck;
  *   <li>{@code subprojects} before {@code subproject-discovery}.
  *   <li>{@code plugin-upgrades} before {@code lock-plugin-versions} (locks only what is still unlocked).
  *   <li>{@code maven-properties-file} before {@code flatten-plugin} (which writes {@code maven-user.properties}).
+ *   <li>{@code nohttp-allowlist} after {@code model-version} (only acts on 4.1.0 POMs).
  *   <li>Checks last; they only report.
  * </ul>
  */
@@ -84,6 +86,7 @@ public final class RuleRegistry {
             new RootMarkerRule(),
             new MavenConfigRule(),
             new MavenWrapperRule(),
+            new NoHttpAllowlistRule(),
             new ExtensionsCheck(),
             new EncryptedPasswordsCheck(),
             new ReactorBomImportCheck(),

@@ -2208,7 +2208,8 @@ public class migrate_v1 {
             new RuleInfo("enforcer-ranges", false,
                     "Widen requireMavenVersion/requireJavaVersion ranges that exclude the targets",
                     "An enforcer range with an upper bound below Maven 4 (or the target Java) fails every build",
-                    "S5, S11a (EnforcerVersionRangeStrategy)", migrate_v1::ruleEnforcerRanges),
+                    "S5, S11a (EnforcerVersionRangeStrategy), S11g (DefaultModelInterpolator)",
+                    migrate_v1::ruleEnforcerRanges),
             new RuleInfo("maven-properties-file", false,
                     "Rename the deprecated .mvn/maven.properties to .mvn/maven-user.properties",
                     "Maven 4 warns that .mvn/maven.properties is deprecated and will no longer be read in Maven 4.1.0",
@@ -2241,6 +2242,10 @@ public class migrate_v1 {
                     "Point the Maven Wrapper at the target Maven 4 distribution",
                     "The wrapper decides which Maven version builds the project",
                     "S5, S8", migrate_v1::ruleMavenWrapper),
+            new RuleInfo("nohttp-allowlist", true,
+                    "Allow the POM 4.1.0 namespace in nohttp checkstyle configurations",
+                    "nohttp's built-in allowlist only knows http://maven.apache.org/POM/4.0.0; the build fails otherwise",
+                    "S21", migrate_v1::ruleNoHttpAllowlist),
             new RuleInfo("check-extensions", true,
                     "Report core and build extensions",
                     "Extensions hook deep into Maven; the release notes ask to verify their Maven 4 support",
@@ -3677,6 +3682,7 @@ public class migrate_v1 {
         String target = c.opts.mavenVersion;
         String targetRelease = target.replaceFirst("-.*$", "");
         String java = String.valueOf(c.opts.javaVersion);
+        Index idx = c.index();
         for (Pom pom : c.project.poms) {
             Editor ed = new Editor(pom.doc);
             for (Element plugin : plugins(pom.root(), false)) {
@@ -3693,7 +3699,9 @@ public class migrate_v1 {
                         return;
                     }
                     String spec = ver.text();
-                    Range r = Range.parse(spec);
+                    // Maven interpolates plugin configuration with the project's properties before the enforcer runs.
+                    String resolved = idx.resolve(pom, spec);
+                    Range r = Range.parse(resolved);
                     if (r == null) {
                         if (!spec.isEmpty()) {
                             c.report.warn(pom.rel, "enforcer-ranges", "cannot evaluate " + e.name + " '" + spec
@@ -3703,6 +3711,12 @@ public class migrate_v1 {
                     }
                     boolean ok = maven ? r.contains(target) && r.contains(targetRelease) : r.contains(java);
                     if (ok) {
+                        return;
+                    }
+                    if (!resolved.equals(spec)) {
+                        c.report.warn(pom.rel, "enforcer-ranges", e.name + " '" + spec + "' resolves to '" + resolved
+                                + "', which excludes " + (maven ? "Maven " + target : "Java " + java)
+                                + "; change the property it uses");
                         return;
                     }
                     if (r.plainMinimum) {
@@ -4155,6 +4169,140 @@ public class migrate_v1 {
             }
         }
         f.text = String.join(nl, out);
+    }
+
+    // ---------------------------------------------------------------- nohttp-allowlist
+
+    static final String NOHTTP_PATTERN = "^http://maven\\.apache\\.org/POM/4\\.1\\.0.*";
+    static final Set<String> NOHTTP_CHECKS =
+            Set.of("io.spring.nohttp.checkstyle.check.NoHttpCheck", "NoHttpCheck", "NoHttp");
+    static final Set<String> NOHTTP_ALLOWLISTS =
+            Set.of("allowlist", "allowlistFileName", "whitelist", "whitelistFileName");
+
+    /** nohttp only allowlists the 4.0.0 POM namespace; add the 4.1.0 one to project nohttp configurations (S21). */
+    static void ruleNoHttpAllowlist(Ctx c) {
+        boolean any410 = false;
+        for (Pom pom : c.project.poms) {
+            String mv = pom.root().childText("modelVersion");
+            any410 |= mv != null ? MODEL_VERSION.equals(mv) : NS_410.equals(pom.root().attr("xmlns"));
+        }
+        if (!any410) {
+            return;
+        }
+        Index idx = c.index();
+        Set<Path> done = new HashSet<>();
+        for (Pom pom : c.project.poms) {
+            for (Element plugin : plugins(pom.root(), false)) {
+                if (!pluginKey(plugin).equals("org.apache.maven.plugins:maven-checkstyle-plugin")
+                        || !usesNoHttp(plugin)) {
+                    continue;
+                }
+                for (Element conf : configurations(plugin)) {
+                    String location = conf.childText("configLocation");
+                    if (location != null) {
+                        allowNoHttp(c, pom, idx.resolve(pom, withoutBasedir(location.trim())), done);
+                    }
+                }
+            }
+        }
+    }
+
+    static boolean usesNoHttp(Element plugin) {
+        Element deps = plugin.child("dependencies");
+        if (deps != null) {
+            for (Element d : deps.children("dependency")) {
+                if ("io.spring.nohttp".equals(d.childText("groupId"))
+                        && "nohttp-checkstyle".equals(d.childText("artifactId"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static String withoutBasedir(String location) {
+        for (String prefix : List.of("${project.basedir}/", "${basedir}/")) {
+            if (location.startsWith(prefix)) {
+                return location.substring(prefix.length());
+            }
+        }
+        return location;
+    }
+
+    static String noHttpHint() {
+        return "allow the 4.1.0 POM namespace with <property name=\"allowlist\" value=\"" + NOHTTP_PATTERN
+                + "\"/> in NoHttpCheck, or the build fails on http://maven.apache.org/POM/4.1.0";
+    }
+
+    static void allowNoHttp(Ctx c, Pom pom, String location, Set<Path> done) {
+        Path path = null;
+        if (!location.isEmpty() && !location.contains("${") && !location.contains(":")) {
+            try {
+                Path p = pom.dir().resolve(location).normalize();
+                path = !Path.of(location).isAbsolute() && p.startsWith(c.project.root) ? p : null;
+            } catch (java.nio.file.InvalidPathException e) { // e.g. characters Windows does not allow
+                path = null;
+            }
+        }
+        if (path == null) {
+            c.report.warn(pom.rel, "nohttp-allowlist", "nohttp configuration '" + location
+                    + "' is not a file in the project; " + noHttpHint());
+            return;
+        }
+        if (!done.add(path)) {
+            return;
+        }
+        String rel = c.project.root.relativize(path).toString().replace('\\', '/');
+        XmlDoc doc = null;
+        if (Files.isRegularFile(path) && isUtf8File(path)) {
+            try {
+                doc = Xml.parse(c.project.file(rel).text);
+            } catch (XmlException e) {
+                doc = null;
+            }
+        }
+        if (doc == null) {
+            c.report.warn(pom.rel, "nohttp-allowlist", "cannot read nohttp configuration " + rel + "; "
+                    + noHttpHint());
+            return;
+        }
+        Editor ed = new Editor(doc);
+        doc.root.walk(module -> {
+            String check = Objects.requireNonNullElse(module.attr("name"), "");
+            if (!module.name.equals("module") || !NOHTTP_CHECKS.contains(check)) {
+                return;
+            }
+            for (Element p : module.children("property")) {
+                String name = Objects.requireNonNullElse(p.attr("name"), "");
+                if (NOHTTP_ALLOWLISTS.contains(name)) {
+                    String value = Objects.requireNonNullElse(p.attr("value"), "");
+                    if (!value.contains("POM/4\\.1\\.0") && !value.contains("POM/4.1.0")) {
+                        c.report.warn(rel, "nohttp-allowlist", "NoHttpCheck already has an " + name + " property; "
+                                + noHttpHint());
+                    }
+                    return;
+                }
+            }
+            ed.append(module, "<property name=\"allowlist\" value=\"" + NOHTTP_PATTERN + "\"/>");
+            c.report.change(rel, "nohttp-allowlist", "added allowlist " + NOHTTP_PATTERN
+                    + " to NoHttpCheck (nohttp only allows the 4.0.0 POM namespace by default)");
+        });
+        String neu = ed.apply();
+        if (!neu.equals(doc.text)) {
+            c.project.file(rel).text = neu;
+        }
+    }
+
+    static boolean isUtf8File(Path path) {
+        try {
+            StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(Files.readAllBytes(path)));
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------- checks (report only)

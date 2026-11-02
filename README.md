@@ -73,7 +73,8 @@ model version 4.1.0 (+ namespace/schema), removed/deprecated model elements, `${
 expressions, `pre-*`/`post-*` phases, wrong parent `relativePath`, Maven 4 incompatible plugin versions,
 `Automatic-Module-Name` with dashes, Nashorn for antrun JavaScript, enforcer ranges that exclude Maven 4,
 `.mvn/maven.properties` rename, well-known HTTP repositories, root marker, obsolete `.mvn/maven.config` options,
-Maven Wrapper distribution.
+Maven Wrapper distribution. Also on by default (can be switched off with `--disable nohttp-allowlist`): the 4.1.0
+POM namespace is added to the allowlist of project nohttp checkstyle configurations, which otherwise reject it.
 
 **Modernizations** (on by default, each with an opt-out): `<subprojects>`, subproject discovery, inherited
 coordinates, parent inference, reactor dependency version inference, Java release, Maven 4 default plugin versions
