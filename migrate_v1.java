@@ -2241,7 +2241,7 @@ public class migrate_v1 {
             new RuleInfo("maven-wrapper", false,
                     "Point the Maven Wrapper at the target Maven 4 distribution",
                     "The wrapper decides which Maven version builds the project",
-                    "S5, S8", migrate_v1::ruleMavenWrapper),
+                    "S5, S8, S12", migrate_v1::ruleMavenWrapper),
             new RuleInfo("nohttp-allowlist", true,
                     "Allow the POM 4.1.0 namespace in nohttp checkstyle configurations",
                     "nohttp's built-in allowlist only knows http://maven.apache.org/POM/4.0.0; the build fails otherwise",
@@ -4120,11 +4120,25 @@ public class migrate_v1 {
             "(apache-maven/)([^/\\s]+)(/apache-maven-)([^/\\s]+?)(-bin\\.(?:zip|tar\\.gz))");
 
     static void ruleMavenWrapper(Ctx c) {
-        ProjectFile f = c.project.file(".mvn/wrapper/maven-wrapper.properties");
+        // root first, then every reactor subproject with its own wrapper (built on its own, e.g. per module in CI)
+        Set<String> rels = new LinkedHashSet<>();
+        rels.add(".mvn/wrapper/maven-wrapper.properties");
+        for (Pom p : c.project.poms) {
+            String dir = p.rel.contains("/") ? p.rel.substring(0, p.rel.lastIndexOf('/') + 1) : "";
+            if (p.inReactor && !dir.startsWith("../")) {
+                rels.add(dir + ".mvn/wrapper/maven-wrapper.properties");
+            }
+        }
+        for (String rel : rels) {
+            migrateWrapperProperties(c, rel);
+        }
+    }
+
+    static void migrateWrapperProperties(Ctx c, String rel) {
+        ProjectFile f = c.project.file(rel);
         if (f.text == null) {
             return;
         }
-        String rel = ".mvn/wrapper/maven-wrapper.properties";
         String nl = f.text.contains("\r\n") ? "\r\n" : "\n";
         List<String> out = new ArrayList<>();
         boolean urlChanged = false;
