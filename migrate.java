@@ -1,57 +1,59 @@
 /*
- * migrate.java - migrates a Maven 3 project to Maven 4.0.0-rc-7.
+ * migrate.java - migrates a Maven 3 project to Maven 4 (target: see Target.MAVEN_VERSION).
  *
- * Run it with nothing but a JDK 17 (or newer):
- *
- *     java migrate.java [options] <project-directory>
+ * RUN
+ *   java migrate.java [options] <project-dir>        (JDK 17 or newer, nothing else needed)
+ *   java migrate.java --help
  *
  * OVERVIEW (read this first)
- * --------------------------
- * The file is one Java source file so that the JDK 17 source launcher can run it without a
- * compilation step, a build tool, or any third-party library. It is organised in numbered
- * sections; each section is a group of small nested types inside the single top-level class:
+ *   The program is one source file so that it runs with the JDK source launcher and needs no
+ *   build step and no third-party library. It is organised in sections, top to bottom:
  *
- *   1. Target constants ....... the one Maven version this script targets, and facts about it.
- *   2. Entry point and CLI .... argument parsing, exit codes, orchestration of one run.
- *   3. Text and XML ........... lossless text files, edits, and a comment/format preserving
- *                               XML syntax tree. Nothing here knows about Maven.
- *   4. Project model .......... POMs, parent/module relations, property interpolation, and the
- *                               read-only view of everything outside the editable files.
- *   5. Rule API and engine .... the Rule interface, findings, and the generic engine that runs
- *                               rules until the project no longer changes.
- *   6. Shared Maven knowledge . version comparison, version ranges, the plugin compatibility
- *                               table, and the per-project Java requirement.
- *   7. RULES .................. one self-contained class per migration step.
- *   8. RULE REGISTRY .......... the single list that decides which rules run, and in which order.
- *   9. Verification ........... the opt-in --verify mode (runs Maven before and after).
- *  10. Reporting .............. unified diffs, the text report, and the JSON report.
- *  11. Disk and process I/O ... the only code that touches the file system or starts processes.
+ *     1. Target          the single place that names the Maven version this script targets
+ *     2. Entry point     main(), command-line parsing, the overall flow
+ *     3. Rule registry   RULES: the ordered list of every migration rule  <-- add new rules here
+ *     4. Rules           one self-contained class per rule (id, description, rationale,
+ *                        source, detect, apply). Rules are pure functions of a ProjectState.
+ *                        4a helpers, 4b POM model, 4c plugins/Java, 4d .mvn/wrapper/CI,
+ *                        4e super-POM changes, 4f plugin catalog (data used by 4c/4e)
+ *     5. Engine          runs the rules to a fixpoint, enforces the write scope, collects the log
+ *     6. Domain          ProjectState, POM views, the reactor index, Java requirement analysis
+ *     7. XML             a lossless XML reader plus text-span editing helpers (formatting and
+ *                        comments outside an edited element stay byte-identical)
+ *     8. Support         version comparison, text formats, unified diff, JSON writer
+ *     9. I/O edge        project loading, transactional writing, git check, --verify
+ *    10. Reporting       text and JSON output
+ *    11. Embedded        Maven Wrapper launch scripts (verbatim, checksum-verified)
  *
- * DATA FLOW
- * ---------
- *   disk --(DiskProjectLoader)--> Project (immutable snapshot)
- *        --(Engine + registry)--> Project' + change log + follow-ups      [pure, no I/O]
- *        --(Reports)-----------> diff / summary / JSON
- *        --(DiskWriter)--------> atomic writes, only when not --dry-run
+ *   Data flow: load files (I/O) -> ProjectState (immutable) -> Engine applies RULES repeatedly
+ *   until no rule changes anything -> list of Changes + Findings -> dry-run diff or atomic write
+ *   -> optional --verify (runs Maven 3 before and Maven 4 after, compares effective POMs).
  *
- * HOW TO ADD OR CHANGE A MIGRATION RULE
- * -------------------------------------
- * Write one class that implements Rule in section 7 and add one line to RuleRegistry.all() in
- * section 8. The engine never needs to change. See docs/ARCHITECTURE.md for a worked example.
+ * ADDING A RULE
+ *   Write a class implementing Rule in section 4 and add one line to RULES in section 3.
+ *   The engine needs no change. See docs/ARCHITECTURE.md for a worked example.
  *
- * Every rule carries its sources (official documentation, Maven source code, or an experiment);
- * the complete list with access dates is in SOURCES.md.
+ * Every rule cites its sources in its RuleInfo; SOURCES.md lists them with access dates.
  */
+
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.io.StringReader;
 import java.io.UncheckedIOException;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -62,25 +64,27 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Deque;
-import java.util.Enumeration;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -89,8661 +93,9643 @@ import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
-/**
- * Maven 3 to Maven 4 migration script; see the overview at the top of this file.
- *
- * <p>The class is only a namespace for the nested types and is never instantiated.
- */
+import javax.lang.model.SourceVersion;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
+
+/** Entry point and namespace for the whole migration tool; see the file header for the layout. */
 final class Migrate {
 
-  private Migrate() {}
+    private Migrate() {}
 
-  // Section 1: Target constants
-
-  /**
-   * The one Maven release this script migrates to.
-   *
-   * <p>This is the only place the target version is defined. There is deliberately no command line
-   * option for it: every rule below was researched and tested against exactly this release, so
-   * supporting another release means re-doing that research and rebuilding the script.
-   *
-   * <p>Source: https://maven.apache.org/docs/history.html (4.0.0-rc-7, released 2026-09-24, is the
-   * newest Maven 4 release; no 4.0.0 GA exists yet).
-   */
-  static final String TARGET_MAVEN_VERSION = "4.0.0-rc-7";
-
-  /**
-   * Minimum Java version needed to run the target Maven version.
-   *
-   * <p>Source: https://maven.apache.org/docs/history.html ("4.0.0-rc-7 ... Java 17").
-   */
-  static final int MAVEN_MIN_JAVA = 17;
-
-  /** POM model version introduced by Maven 4; required for all Maven 4 only POM features. */
-  static final String TARGET_MODEL_VERSION = "4.1.0";
-
-  /** Model version of Maven 3 POMs. */
-  static final String LEGACY_MODEL_VERSION = "4.0.0";
-
-  /** Prefix shared by all POM XML namespaces; the model version is appended to it. */
-  static final String POM_NAMESPACE_PREFIX = "http://maven.apache.org/POM/";
-
-  /** Value of {@code xsi:schemaLocation} for a POM of the target model version. */
-  static final String TARGET_SCHEMA_LOCATION =
-      POM_NAMESPACE_PREFIX
-          + TARGET_MODEL_VERSION
-          + " https://maven.apache.org/xsd/maven-"
-          + TARGET_MODEL_VERSION
-          + ".xsd";
-
-  /** Group id Maven assumes for a plugin that declares none. */
-  static final String DEFAULT_PLUGIN_GROUP = "org.apache.maven.plugins";
-
-  /**
-   * SHA-256 checksums of the target Maven binary distributions, keyed by file name suffix.
-   *
-   * <p>Used to keep an existing {@code distributionSha256Sum} in the wrapper configuration valid.
-   * Computed from the artifacts on Maven Central on 2026-11-13.
-   */
-  static final Map<String, String> TARGET_DISTRIBUTION_SHA256 =
-      Map.of(
-          "-bin.zip", "6ef648cbd5d06c4669fb43256b2fd03954019d97ab4f42fdfaa0a2d46ede9f2e",
-          "-bin.tar.gz", "951c63267687d418bb9c06c08e25544328583519919b96617aa722f813b19e6f");
-
-  /**
-   * Versions of the plugins that Maven {@value #TARGET_MAVEN_VERSION} binds to the built-in
-   * lifecycles when a project does not choose a version itself.
-   *
-   * <p>Source: {@code org/apache/maven/lifecycle/plugin-versions.properties} inside {@code
-   * maven-core-4.0.0-rc-7.jar}.
-   */
-  static final Map<String, String> MAVEN_DEFAULT_PLUGIN_VERSIONS =
-      Map.ofEntries(
-          Map.entry("maven-clean-plugin", "3.5.0"),
-          Map.entry("maven-compiler-plugin", "3.16.0"),
-          Map.entry("maven-deploy-plugin", "3.2.0"),
-          Map.entry("maven-ear-plugin", "3.4.0"),
-          Map.entry("maven-ejb-plugin", "3.3.0"),
-          Map.entry("maven-install-plugin", "3.2.0"),
-          Map.entry("maven-jar-plugin", "3.5.1"),
-          Map.entry("maven-plugin-plugin", "3.16.0"),
-          Map.entry("maven-rar-plugin", "3.1.0"),
-          Map.entry("maven-resources-plugin", "3.5.0"),
-          Map.entry("maven-site-plugin", "3.22.0"),
-          Map.entry("maven-surefire-plugin", "3.6.0"),
-          Map.entry("maven-war-plugin", "3.5.1"));
-
-  // Section 2: Entry point and command line
-
-  /**
-   * Program entry point.
-   *
-   * @param args command line arguments, see {@link Cli#USAGE}
-   */
-  public static void main(String[] args) {
-    Application application = new Application(System.out, System.err, new DiskProcessRunner());
-    System.exit(application.run(args));
-  }
-
-  /** Process exit codes; stable, so that scripts and CI jobs can rely on them. */
-  static final class ExitCode {
-    /** The run finished; changes were written, or (with --dry-run) would be written, or none. */
-    static final int OK = 0;
-
-    /** The run was aborted by an error; no file was modified. */
-    static final int ERROR = 1;
-
-    /** The command line was invalid. */
-    static final int USAGE = 2;
-
-    /** The Git working tree has uncommitted changes and --force was not given. */
-    static final int DIRTY_WORKING_TREE = 3;
-
-    /** --verify found a Maven failure or an effective POM difference no rule explains. */
-    static final int VERIFY_FAILED = 4;
-
-    private ExitCode() {}
-  }
-
-  /** Output format of the final report. */
-  enum Format {
-    /** Human readable text. */
-    TEXT,
-    /** One JSON document on standard output; see README for the schema. */
-    JSON
-  }
-
-  /**
-   * Parsed command line options.
-   *
-   * @param projectDir the project directory to migrate
-   * @param dryRun whether to only show what would change
-   * @param force whether to run despite uncommitted Git changes
-   * @param verify whether to run Maven before and after and compare the effective POMs
-   * @param format report format
-   * @param maven3Command explicit Maven 3 command for --verify, empty to auto-detect
-   * @param maven4Command explicit Maven 4 command for --verify, empty to auto-detect
-   * @param localRepository explicit local repository to read parent POMs and plugins from
-   * @param skippedRules rule ids that must not run
-   * @param enabledRules ids of opt-in rules that should run
-   * @param listRules whether to print the rule catalogue and exit
-   * @param help whether to print the usage text and exit
-   */
-  record Options(
-      Optional<Path> projectDir,
-      boolean dryRun,
-      boolean force,
-      boolean verify,
-      Format format,
-      Optional<String> maven3Command,
-      Optional<String> maven4Command,
-      Optional<Path> localRepository,
-      Set<String> skippedRules,
-      Set<String> enabledRules,
-      boolean listRules,
-      boolean help) {}
-
-  /** Command line parsing; pure, so it can be tested without running a migration. */
-  static final class Cli {
-    /** Usage text printed by --help and after a usage error. */
-    static final String USAGE =
-        String.join(
-            System.lineSeparator(),
-            "Usage: java migrate.java [options] <project-directory>",
-            "",
-            "Migrates a Maven 3 project to Maven " + TARGET_MAVEN_VERSION + ".",
-            "",
-            "Options:",
-            "  --dry-run            Show a unified diff of every planned change, write nothing.",
-            "  --force              Run even if the Git working tree has uncommitted changes.",
-            "  --verify             Run Maven before and after the migration and compare the",
-            "                       effective POMs (needs Maven 3 and Maven 4, see README).",
-            "  --mvn3 <command>     Maven 3 command for --verify (default: mvn, or the wrapper).",
-            "  --mvn4 <command>     Maven 4 command for --verify (default: the migrated wrapper,",
-            "                       or mvn).",
-            "  --local-repo <dir>   Local repository to read parent POMs and plugins from",
-            "                       (default: ~/.m2/repository). It is never written to.",
-            "  --format text|json   Report format (default: text).",
-            "  --skip <rule-id>     Do not run this rule (repeatable).",
-            "  --enable <rule-id>   Run this opt-in rule (repeatable).",
-            "  --list-rules         Print all rules with their rationale and sources, then exit.",
-            "  --help               Print this help, then exit.",
-            "",
-            "Exit codes: 0 ok, 1 error, 2 usage, 3 uncommitted Git changes, 4 --verify failed.");
-
-    private Cli() {}
+    // =============================================================================================
+    // 1. TARGET - the one place that names the Maven release this script migrates to.
+    // =============================================================================================
 
     /**
-     * Parses the command line.
-     *
-     * @param args raw arguments
-     * @return the parsed options
-     * @throws UsageException if an option is unknown, lacks its value, or the directory is missing
+     * Facts about the target Maven release. Supporting a newer Maven release means updating these
+     * constants (and re-checking the rules against its release notes), i.e. rebuilding the script.
      */
-    static Options parse(String[] args) {
-      Optional<Path> projectDir = Optional.empty();
-      boolean dryRun = false;
-      boolean force = false;
-      boolean verify = false;
-      boolean listRules = false;
-      boolean help = false;
-      Format format = Format.TEXT;
-      Optional<String> maven3 = Optional.empty();
-      Optional<String> maven4 = Optional.empty();
-      Optional<Path> localRepository = Optional.empty();
-      Set<String> skipped = new LinkedHashSet<>();
-      Set<String> enabled = new LinkedHashSet<>();
-      Deque<String> queue = new ArrayDeque<>(Arrays.asList(args));
-      while (!queue.isEmpty()) {
-        String arg = queue.removeFirst();
-        switch (arg) {
-          case "--dry-run" -> dryRun = true;
-          case "--force" -> force = true;
-          case "--verify" -> verify = true;
-          case "--list-rules" -> listRules = true;
-          case "--help", "-h" -> help = true;
-          case "--format" -> format = parseFormat(value(arg, queue));
-          case "--mvn3" -> maven3 = Optional.of(value(arg, queue));
-          case "--mvn4" -> maven4 = Optional.of(value(arg, queue));
-          case "--local-repo" -> localRepository = Optional.of(Path.of(value(arg, queue)));
-          case "--skip" -> skipped.add(value(arg, queue));
-          case "--enable" -> enabled.add(value(arg, queue));
-          default -> {
-            if (arg.startsWith("-")) {
-              throw new UsageException("Unknown option: " + arg);
+    static final class Target {
+        /**
+         * The Maven release this script targets. Maven 4 has no GA release yet (history page,
+         * accessed 2026-11-13: "Maven 4.0+ (not yet GA)"); 4.0.0-rc-7 (2026-09-24) is the newest.
+         */
+        static final String MAVEN_VERSION = "4.0.0-rc-7";
+
+        /** SHA-256 of apache-maven-4.0.0-rc-7-bin.zip (cross-checked against Central's SHA-512). */
+        static final String MAVEN_DISTRIBUTION_SHA256 =
+                "6ef648cbd5d06c4669fb43256b2fd03954019d97ab4f42fdfaa0a2d46ede9f2e";
+
+        /** Java version required to run the target Maven (history page: "Java 17"). */
+        static final int MAVEN_MIN_JAVA = 17;
+
+        /** Maven Wrapper release whose only-script mvnw/mvnw.cmd are embedded in WrapperScripts. */
+        static final String WRAPPER_VERSION = "3.3.4";
+
+        /** POM namespace and schema of model version 4.1.0. */
+        static final String POM_NAMESPACE_410 = "http://maven.apache.org/POM/4.1.0";
+
+        static final String POM_SCHEMA_LOCATION_410 =
+                "http://maven.apache.org/POM/4.1.0 https://maven.apache.org/xsd/maven-4.1.0.xsd";
+
+        static final String POM_NAMESPACE_400 = "http://maven.apache.org/POM/4.0.0";
+
+        static final String MODEL_VERSION_410 = "4.1.0";
+
+        /** Version of this script (independent of the target Maven version). */
+        static final String SCRIPT_VERSION = "1.0.0";
+
+        private Target() {}
+    }
+
+    // =============================================================================================
+    // 2. ENTRY POINT
+    // =============================================================================================
+
+    /** Exit codes of the program. */
+    static final class ExitCode {
+        static final int OK = 0;
+        static final int FAILURE = 1;
+        static final int USAGE = 2;
+        static final int REFUSED = 3;
+
+        private ExitCode() {}
+    }
+
+    /**
+     * Program entry point. Parses arguments, runs the migration and exits with an {@link ExitCode}.
+     *
+     * @param args command-line arguments, see {@link Cli#usage()}
+     */
+    public static void main(String[] args) {
+        int code = Application.run(args, System.out, System.err);
+        System.exit(code);
+    }
+
+    /** Output format of the change log. */
+    enum OutputFormat {
+        TEXT,
+        JSON
+    }
+
+    /**
+     * Parsed command-line options.
+     *
+     * @param projectDir the project to migrate (absolute, normalised)
+     * @param dryRun print a unified diff and write nothing
+     * @param force run even when the Git working tree has uncommitted changes
+     * @param verify run Maven before and after the migration and compare effective POMs
+     * @param format text or JSON output
+     * @param maven3Command command used for the "before" run, or empty for the default
+     * @param maven4Command command used for the "after" run, or empty for the default (wrapper)
+     * @param addWrapper whether a missing Maven Wrapper is added
+     * @param localRepository directory used read-only to look up external parent POMs, or empty
+     *     when the lookup is disabled
+     */
+    record Options(
+            Path projectDir,
+            boolean dryRun,
+            boolean force,
+            boolean verify,
+            OutputFormat format,
+            Optional<String> maven3Command,
+            Optional<String> maven4Command,
+            boolean addWrapper,
+            Optional<Path> localRepository) {}
+
+    /** Thrown for invalid command-line arguments; the message is shown with the usage text. */
+    static final class UsageException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        UsageException(String message) {
+            super(message);
+        }
+    }
+
+    /** Command-line parsing. Pure apart from reading the user's home directory default. */
+    static final class Cli {
+        private Cli() {}
+
+        /** Returns the usage text shown by --help and on usage errors. */
+        static String usage() {
+            return String.join(
+                    "\n",
+                    "Usage: java migrate.java [options] <project-dir>",
+                    "",
+                    "Migrates the Maven project in <project-dir> to Maven "
+                            + Target.MAVEN_VERSION
+                            + ".",
+                    "",
+                    "Options:",
+                    "  --dry-run              show a unified diff of all planned changes, write"
+                            + " nothing",
+                    "  --force                run even if the Git working tree has uncommitted"
+                            + " changes",
+                    "  --format text|json     output format of the change log (default: text)",
+                    "  --verify               run Maven before (Maven 3) and after (Maven 4) the"
+                            + " migration",
+                    "                         and compare the effective POMs (needs Maven"
+                            + " installations)",
+                    "  --maven3-cmd <cmd>     Maven 3 command for --verify (default: mvn on the"
+                            + " PATH)",
+                    "  --maven4-cmd <cmd>     Maven 4 command for --verify (default: the project's"
+                            + " wrapper)",
+                    "  --no-wrapper           do not add a Maven Wrapper when the project has none",
+                    "  --local-repo <dir>     local repository used read-only to read external"
+                            + " parent POMs",
+                    "                         (default: ~/.m2/repository; 'none' disables the"
+                            + " lookup)",
+                    "  -h, --help             show this help",
+                    "");
+        }
+
+        /**
+         * Parses the arguments.
+         *
+         * @param args raw arguments
+         * @param userHome the user's home directory, used for the default local repository
+         * @return the options, or empty when help was requested
+         * @throws UsageException for unknown options, missing values or a missing project directory
+         */
+        static Optional<Options> parse(List<String> args, Path userHome) throws UsageException {
+            OptionsBuilder builder = new OptionsBuilder(userHome);
+            Deque<String> remaining = new ArrayDeque<>(args);
+            while (!remaining.isEmpty()) {
+                String arg = remaining.removeFirst();
+                if ("-h".equals(arg) || "--help".equals(arg)) {
+                    return Optional.empty();
+                }
+                if (!builder.flag(arg) && !builder.valueOption(arg, remaining)) {
+                    builder.positional(arg);
+                }
             }
-            if (projectDir.isPresent()) {
-              throw new UsageException("Only one project directory can be given, got also: " + arg);
+            return Optional.of(builder.build());
+        }
+
+        /** Collects option values while the arguments are read. */
+        private static final class OptionsBuilder {
+            private boolean dryRun;
+            private boolean force;
+            private boolean verify;
+            private boolean addWrapper = true;
+            private OutputFormat format = OutputFormat.TEXT;
+            private Optional<String> maven3 = Optional.empty();
+            private Optional<String> maven4 = Optional.empty();
+            private Optional<Path> localRepo;
+            private Optional<Path> project = Optional.empty();
+
+            OptionsBuilder(Path userHome) {
+                localRepo = Optional.of(userHome.resolve(".m2").resolve("repository"));
             }
-            projectDir = Optional.of(Path.of(arg));
-          }
+
+            /** Applies a flag without value; returns false if {@code arg} is not one. */
+            boolean flag(String arg) {
+                switch (arg) {
+                    case "--dry-run" -> dryRun = true;
+                    case "--force" -> force = true;
+                    case "--verify" -> verify = true;
+                    case "--no-wrapper" -> addWrapper = false;
+                    default -> {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            /** Applies an option that takes a value; returns false if {@code arg} is not one. */
+            boolean valueOption(String arg, Deque<String> remaining) throws UsageException {
+                switch (arg) {
+                    case "--format" -> format = parseFormat(valueOf(remaining, arg));
+                    case "--maven3-cmd" -> maven3 = Optional.of(valueOf(remaining, arg));
+                    case "--maven4-cmd" -> maven4 = Optional.of(valueOf(remaining, arg));
+                    case "--local-repo" -> localRepo = parseLocalRepo(valueOf(remaining, arg));
+                    default -> {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            /** Accepts the project directory (exactly one, not starting with '-'). */
+            void positional(String arg) throws UsageException {
+                if (arg.startsWith("-")) {
+                    throw new UsageException("Unknown option: " + arg);
+                }
+                if (project.isPresent()) {
+                    throw new UsageException("Only one project directory may be given");
+                }
+                project = Optional.of(Path.of(arg).toAbsolutePath().normalize());
+            }
+
+            Options build() throws UsageException {
+                if (project.isEmpty()) {
+                    throw new UsageException("Missing <project-dir>");
+                }
+                if (dryRun && verify) {
+                    throw new UsageException(
+                            "--verify needs to write the migration; it cannot be combined with"
+                                    + " --dry-run");
+                }
+                return new Options(
+                        project.get(),
+                        dryRun,
+                        force,
+                        verify,
+                        format,
+                        maven3,
+                        maven4,
+                        addWrapper,
+                        localRepo);
+            }
         }
-      }
-      if (projectDir.isEmpty() && !help && !listRules) {
-        throw new UsageException("Missing <project-directory>.");
-      }
-      if (dryRun && verify) {
-        throw new UsageException(
-            "--verify needs the migrated files on disk and cannot be combined with --dry-run.");
-      }
-      return new Options(
-          projectDir,
-          dryRun,
-          force,
-          verify,
-          format,
-          maven3,
-          maven4,
-          localRepository,
-          Set.copyOf(skipped),
-          Set.copyOf(enabled),
-          listRules,
-          help);
-    }
 
-    private static String value(String option, Deque<String> queue) {
-      if (queue.isEmpty()) {
-        throw new UsageException("Option " + option + " needs a value.");
-      }
-      return queue.removeFirst();
-    }
-
-    private static Format parseFormat(String value) {
-      return switch (value) {
-        case "text" -> Format.TEXT;
-        case "json" -> Format.JSON;
-        default -> throw new UsageException("Unknown format '" + value + "', use text or json.");
-      };
-    }
-  }
-
-  /** Thrown for an invalid command line; reported together with the usage text. */
-  static final class UsageException extends RuntimeException {
-    private static final long serialVersionUID = 1L;
-
-    /**
-     * Creates the exception.
-     *
-     * @param message what is wrong with the command line
-     */
-    UsageException(String message) {
-      super(message);
-    }
-  }
-
-  /**
-   * Thrown when the migration cannot continue; the message is shown to the user as is.
-   *
-   * <p>Nothing has been written when this is thrown before the write phase, and each file is
-   * written atomically, so a project is never left with a half-written file.
-   */
-  static final class MigrationException extends RuntimeException {
-    private static final long serialVersionUID = 1L;
-
-    /**
-     * Creates the exception.
-     *
-     * @param message a complete, user readable description of the problem
-     */
-    MigrationException(String message) {
-      super(message);
-    }
-
-    /**
-     * Creates the exception.
-     *
-     * @param message a complete, user readable description of the problem
-     * @param cause the underlying failure
-     */
-    MigrationException(String message, Throwable cause) {
-      super(message, cause);
-    }
-  }
-
-  /**
-   * One run of the script: parse arguments, load, migrate, report, write.
-   *
-   * <p>All collaborators that touch the outside world are passed in, so the orchestration can be
-   * exercised in tests.
-   */
-  static final class Application {
-    private final PrintStream out;
-    private final PrintStream err;
-    private final ProcessRunner processes;
-
-    /**
-     * Creates the application.
-     *
-     * @param out stream for the report
-     * @param err stream for errors and, with JSON output, for progress messages
-     * @param processes runner for external commands (git, mvn)
-     */
-    Application(PrintStream out, PrintStream err, ProcessRunner processes) {
-      this.out = out;
-      this.err = err;
-      this.processes = processes;
-    }
-
-    /**
-     * Runs the script.
-     *
-     * @param args command line arguments
-     * @return the process exit code, one of {@link ExitCode}
-     */
-    int run(String[] args) {
-      try {
-        Options options = Cli.parse(args);
-        if (options.help()) {
-          out.println(Cli.USAGE);
-          return ExitCode.OK;
+        /** Takes the value that follows an option from the remaining arguments. */
+        private static String valueOf(Deque<String> remaining, String option)
+                throws UsageException {
+            if (remaining.isEmpty()) {
+                throw new UsageException("Option " + option + " needs a value");
+            }
+            return remaining.removeFirst();
         }
-        if (options.listRules()) {
-          out.print(Reports.ruleCatalogue(RuleRegistry.all()));
-          return ExitCode.OK;
+
+        private static OutputFormat parseFormat(String value) throws UsageException {
+            return switch (value) {
+                case "text" -> OutputFormat.TEXT;
+                case "json" -> OutputFormat.JSON;
+                default ->
+                        throw new UsageException(
+                                "--format must be 'text' or 'json', not '" + value + "'");
+            };
         }
-        return migrate(options);
-      } catch (UsageException e) {
-        err.println("ERROR: " + e.getMessage());
-        err.println();
-        err.println(Cli.USAGE);
-        return ExitCode.USAGE;
-      } catch (MigrationException e) {
-        err.println("ERROR: " + e.getMessage());
-        err.println("No file was modified.");
-        return ExitCode.ERROR;
-      }
-    }
 
-    private int migrate(Options options) {
-      Path projectDir = options.projectDir().orElseThrow().toAbsolutePath().normalize();
-      if (!Files.isDirectory(projectDir)) {
-        throw new MigrationException("Not a directory: " + projectDir);
-      }
-      Optional<String> dirty = GitGuard.uncommittedChanges(projectDir, processes);
-      if (dirty.isPresent() && !options.force() && !options.dryRun()) {
-        err.println("ERROR: " + dirty.get());
-        err.println("Commit or stash the changes, or pass --force. No file was modified.");
-        return ExitCode.DIRTY_WORKING_TREE;
-      }
-
-      Path localRepository =
-          options.localRepository().orElseGet(DiskSurroundings::defaultRepository);
-      Project before = DiskProjectLoader.load(projectDir, localRepository);
-      List<Rule> rules = RuleRegistry.active(options.skippedRules(), options.enabledRules());
-      MigrationResult result = Engine.run(before, rules);
-
-      Optional<VerifyResult> verification = Optional.empty();
-      if (options.verify()) {
-        Verifier verifier = new Verifier(projectDir, options, processes, err, rules);
-        verification =
-            Optional.of(verifier.verify(result, () -> write(projectDir, options, result)));
-      } else {
-        write(projectDir, options, result);
-      }
-
-      Report report = Report.of(projectDir, options, result, verification);
-      out.print(options.format() == Format.JSON ? Reports.json(report) : Reports.text(report));
-      out.flush();
-      boolean verifyFailed = verification.map(VerifyResult::failed).orElse(false);
-      return verifyFailed ? ExitCode.VERIFY_FAILED : ExitCode.OK;
-    }
-
-    private static void write(Path projectDir, Options options, MigrationResult result) {
-      if (!options.dryRun()) {
-        DiskWriter.write(projectDir, result.before(), result.after());
-      }
-    }
-  }
-
-  // Section 3: Text files, edits, and a lossless XML syntax tree
-
-  /** Byte order mark found at the start of a file; kept so the file is written back identically. */
-  enum Bom {
-    /** No byte order mark. */
-    NONE(new int[] {}, StandardCharsets.UTF_8),
-    /** UTF-8 byte order mark. */
-    UTF_8(new int[] {0xEF, 0xBB, 0xBF}, StandardCharsets.UTF_8),
-    /** UTF-16 big endian byte order mark. */
-    UTF_16BE(new int[] {0xFE, 0xFF}, StandardCharsets.UTF_16BE),
-    /** UTF-16 little endian byte order mark. */
-    UTF_16LE(new int[] {0xFF, 0xFE}, StandardCharsets.UTF_16LE);
-
-    private final int[] bytes;
-    private final Charset charset;
-
-    Bom(int[] bytes, Charset charset) {
-      this.bytes = bytes;
-      this.charset = charset;
-    }
-
-    /**
-     * Returns the number of bytes of the mark.
-     *
-     * @return the length in bytes
-     */
-    int length() {
-      return bytes.length;
-    }
-
-    /**
-     * Returns the encoding the mark stands for.
-     *
-     * @return the charset
-     */
-    Charset charset() {
-      return charset;
-    }
-
-    /**
-     * Tells whether file content starts with this mark.
-     *
-     * @param content raw file content
-     * @return true if the first bytes are this mark
-     */
-    boolean startsFile(byte[] content) {
-      if (bytes.length == 0 || content.length < bytes.length) {
-        return false;
-      }
-      for (int i = 0; i < bytes.length; i++) {
-        if ((content[i] & 0xFF) != bytes[i]) {
-          return false;
+        private static Optional<Path> parseLocalRepo(String value) {
+            if ("none".equals(value)) {
+                return Optional.empty();
+            }
+            return Optional.of(Path.of(value).toAbsolutePath().normalize());
         }
-      }
-      return true;
     }
 
-    /**
-     * Finds the byte order mark of file content.
-     *
-     * @param content raw file content
-     * @return the mark, {@link #NONE} if there is none
-     */
-    static Bom detect(byte[] content) {
-      for (Bom bom : List.of(UTF_8, UTF_16BE, UTF_16LE)) {
-        if (bom.startsFile(content)) {
-          return bom;
+    /** Thrown when the migration cannot proceed; the message is shown to the user. */
+    static final class MigrationException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        MigrationException(String message) {
+            super(message);
         }
-      }
-      return NONE;
-    }
 
-    /**
-     * Writes the bytes of the mark.
-     *
-     * @param target receives the bytes
-     */
-    void writeTo(ByteArrayOutputStream target) {
-      for (int value : bytes) {
-        target.write(value);
-      }
-    }
-  }
-
-  /**
-   * An editable text file together with everything needed to write it back byte-identically.
-   *
-   * @param path path relative to the project directory, with {@code /} as separator
-   * @param text decoded content, without the byte order mark
-   * @param charset encoding the file was read with and will be written with
-   * @param bom byte order mark of the file
-   */
-  record TextFile(String path, String text, Charset charset, Bom bom) {
-
-    private static final Pattern XML_ENCODING =
-        Pattern.compile("^<\\?xml[^>]*?encoding\\s*=\\s*[\"']([A-Za-z0-9._-]+)[\"']");
-
-    /**
-     * Decodes raw file content.
-     *
-     * <p>The encoding is taken from the byte order mark, else from the XML declaration, else UTF-8.
-     * Decoding is strict: content that is not valid in that encoding is rejected instead of being
-     * silently replaced, because writing it back would corrupt the file.
-     *
-     * @param path project relative path, used in error messages
-     * @param content raw bytes
-     * @return the decoded file
-     * @throws MigrationException if the content cannot be decoded and re-encoded losslessly
-     */
-    static TextFile decode(String path, byte[] content) {
-      Bom bom = Bom.detect(content);
-      Charset charset = bom == Bom.NONE ? declaredCharset(path, content) : bom.charset();
-      ByteBuffer body = ByteBuffer.wrap(content, bom.length(), content.length - bom.length());
-      try {
-        String text =
-            charset
-                .newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(body)
-                .toString();
-        TextFile file = new TextFile(path, text, charset, bom);
-        if (!Arrays.equals(file.encode(), content)) {
-          throw new MigrationException(
-              path + ": cannot be re-encoded losslessly as " + charset + "; refusing to touch it.");
+        MigrationException(String message, Throwable cause) {
+            super(message, cause);
         }
-        return file;
-      } catch (CharacterCodingException e) {
-        throw new MigrationException(
-            path + ": content is not valid " + charset + "; fix the file encoding first.", e);
-      }
     }
 
-    /**
-     * Decodes a file that has no declared encoding, such as {@code .mvn/maven.config}.
-     *
-     * <p>UTF-8 is tried first; content that is not valid UTF-8 is read as ISO-8859-1, which maps
-     * every byte to one character and therefore always round-trips.
-     *
-     * @param path project relative path
-     * @param content raw bytes
-     * @return the decoded file
-     */
-    static TextFile decodeLeniently(String path, byte[] content) {
-      try {
-        return decode(path, content);
-      } catch (MigrationException e) {
-        return new TextFile(
-            path,
-            new String(content, StandardCharsets.ISO_8859_1),
-            StandardCharsets.ISO_8859_1,
-            Bom.NONE);
-      }
-    }
+    /** The overall flow: parse, check, load, plan, report, write, verify. */
+    static final class Application {
+        private Application() {}
 
-    private static Charset declaredCharset(String path, byte[] content) {
-      int probeLength = Math.min(content.length, 200);
-      String probe = new String(content, 0, probeLength, StandardCharsets.ISO_8859_1);
-      Matcher matcher = XML_ENCODING.matcher(probe);
-      if (!matcher.find()) {
-        return StandardCharsets.UTF_8;
-      }
-      try {
-        return Charset.forName(matcher.group(1));
-      } catch (IllegalArgumentException e) {
-        throw new MigrationException(
-            path + ": unsupported encoding '" + matcher.group(1) + "' in the XML declaration.", e);
-      }
-    }
-
-    /**
-     * Encodes the file for writing.
-     *
-     * @return byte order mark (if any) followed by the encoded text
-     */
-    byte[] encode() {
-      ByteArrayOutputStream bytes = new ByteArrayOutputStream(text.length() + bom.length());
-      bom.writeTo(bytes);
-      try {
-        ByteBuffer encoded =
-            charset
-                .newEncoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .encode(CharBuffer.wrap(text));
-        bytes.write(encoded.array(), encoded.arrayOffset(), encoded.remaining());
-      } catch (CharacterCodingException e) {
-        throw new MigrationException(
-            path + ": new content cannot be encoded as " + charset + ".", e);
-      }
-      return bytes.toByteArray();
-    }
-
-    /**
-     * Returns a copy with different text and the same encoding.
-     *
-     * @param newText the new content
-     * @return the changed file
-     */
-    TextFile withText(String newText) {
-      return new TextFile(path, newText, charset, bom);
-    }
-
-    /**
-     * Returns the line separator the file uses.
-     *
-     * @return {@code "\r\n"} if the file contains one, otherwise {@code "\n"}
-     */
-    String lineSeparator() {
-      return text.contains("\r\n") ? "\r\n" : "\n";
-    }
-  }
-
-  /** A planned change to the project; produced by rules, applied by the engine. */
-  sealed interface Change permits Edit, NewFile {
-    /**
-     * Returns the file the change applies to.
-     *
-     * @return project relative path
-     */
-    String file();
-  }
-
-  /**
-   * Replaces the characters {@code [start, end)} of a file. Everything outside the range stays
-   * byte-identical, which is how the script preserves formatting and comments.
-   *
-   * @param file project relative path
-   * @param start offset of the first replaced character
-   * @param end offset after the last replaced character; equal to {@code start} for an insertion
-   * @param replacement the new text for the range
-   */
-  record Edit(String file, int start, int end, String replacement) implements Change {
-    /**
-     * Validates the range.
-     *
-     * @param file project relative path
-     * @param start offset of the first replaced character
-     * @param end offset after the last replaced character
-     * @param replacement the new text for the range
-     */
-    Edit {
-      if (start < 0 || end < start) {
-        throw new IllegalArgumentException("Invalid edit range " + start + ".." + end);
-      }
-    }
-
-    /**
-     * Tells whether two edits cannot be applied in the same pass.
-     *
-     * @param other another edit
-     * @return true if both touch the same file and their ranges intersect or start at the same
-     *     offset (the order of two insertions at one offset would be ambiguous)
-     */
-    boolean conflictsWith(Edit other) {
-      if (!file.equals(other.file)) {
-        return false;
-      }
-      return start == other.start || (start < other.end && other.start < end);
-    }
-  }
-
-  /**
-   * Creates a file that does not exist yet.
-   *
-   * @param file project relative path
-   * @param content the complete content, encoded as UTF-8
-   */
-  record NewFile(String file, String content) implements Change {}
-
-  /** Pure helpers for applying edits to text. */
-  static final class Edits {
-    private Edits() {}
-
-    /**
-     * Applies non-conflicting edits to a text.
-     *
-     * @param text the original text
-     * @param edits edits for this text, in any order, none conflicting with another
-     * @return the edited text
-     */
-    static String apply(String text, List<Edit> edits) {
-      List<Edit> ordered = new ArrayList<>(edits);
-      ordered.sort(Comparator.comparingInt(Edit::start).reversed());
-      StringBuilder result = new StringBuilder(text);
-      int previousStart = Integer.MAX_VALUE;
-      for (Edit edit : ordered) {
-        if (edit.end() > previousStart || edit.end() > text.length()) {
-          throw new IllegalStateException("Overlapping or out-of-range edits in " + edit.file());
+        /**
+         * Runs the program and returns its exit code. Never throws for expected failures.
+         *
+         * @param args command-line arguments
+         * @param out standard output (change log, diff, JSON)
+         * @param err standard error (errors and usage)
+         * @return the exit code
+         */
+        static int run(String[] args, PrintStream out, PrintStream err) {
+            Options options;
+            try {
+                Optional<Options> parsed =
+                        Cli.parse(List.of(args), Path.of(System.getProperty("user.home")));
+                if (parsed.isEmpty()) {
+                    out.print(Cli.usage());
+                    return ExitCode.OK;
+                }
+                options = parsed.get();
+            } catch (UsageException e) {
+                err.println("error: " + e.getMessage());
+                err.print(Cli.usage());
+                return ExitCode.USAGE;
+            }
+            try {
+                return migrate(options, out, err);
+            } catch (MigrationException | XmlParseException e) {
+                err.println("error: " + e.getMessage());
+                return ExitCode.FAILURE;
+            }
         }
-        result.replace(edit.start(), edit.end(), edit.replacement());
-        previousStart = edit.start();
-      }
-      return result.toString();
-    }
-  }
 
-  /** A node of the XML syntax tree; covers the characters {@code [start, end)} of the text. */
-  abstract static sealed class Node permits Element, Text, Comment, Markup {
-    private final int start;
-    private final int end;
+        private static int migrate(Options options, PrintStream out, PrintStream err) {
+            Path root = options.projectDir();
+            if (!Files.isRegularFile(root.resolve("pom.xml"))) {
+                throw new MigrationException("No pom.xml found in " + root);
+            }
+            Console console = new Console(options.format(), out, err);
+            console.banner(options);
+            Optional<String> gitProblem = GitCheck.uncommittedChanges(root);
+            if (gitProblem.isPresent() && !options.force()) {
+                err.println(
+                        "error: " + gitProblem.get() + " Commit or stash them, or pass --force.");
+                return ExitCode.REFUSED;
+            }
+            gitProblem.ifPresent(problem -> console.note("--force given; ignoring: " + problem));
 
-    /**
-     * Creates a node.
-     *
-     * @param start offset of the first character
-     * @param end offset after the last character
-     */
-    Node(int start, int end) {
-      this.start = start;
-      this.end = end;
-    }
-
-    /**
-     * Returns where the node starts.
-     *
-     * @return offset of the first character
-     */
-    int start() {
-      return start;
-    }
-
-    /**
-     * Returns where the node ends.
-     *
-     * @return offset after the last character
-     */
-    int end() {
-      return end;
-    }
-  }
-
-  /** Character data, either plain text or a CDATA section. */
-  static final class Text extends Node {
-    private final String value;
-
-    /**
-     * Creates character data.
-     *
-     * @param start offset of the first character
-     * @param end offset after the last character
-     * @param value decoded text
-     */
-    Text(int start, int end, String value) {
-      super(start, end);
-      this.value = value;
-    }
-
-    /**
-     * Returns the text with entity references resolved.
-     *
-     * @return decoded character data
-     */
-    String value() {
-      return value;
-    }
-  }
-
-  /** An XML comment; never interpreted, always preserved. */
-  static final class Comment extends Node {
-    /**
-     * Creates a comment node.
-     *
-     * @param start offset of the first character
-     * @param end offset after the last character
-     */
-    Comment(int start, int end) {
-      super(start, end);
-    }
-  }
-
-  /** XML declaration, processing instruction or DOCTYPE; never interpreted, always preserved. */
-  static final class Markup extends Node {
-    /**
-     * Creates a markup node.
-     *
-     * @param start offset of the first character
-     * @param end offset after the last character
-     */
-    Markup(int start, int end) {
-      super(start, end);
-    }
-  }
-
-  /**
-   * An attribute of an element.
-   *
-   * @param name attribute name as written, including a namespace prefix if present
-   * @param value decoded value
-   * @param start offset of the whitespace that precedes the attribute name
-   * @param valueStart offset of the first character inside the quotes
-   * @param valueEnd offset of the closing quote
-   * @param end offset after the closing quote
-   */
-  record Attribute(String name, String value, int start, int valueStart, int valueEnd, int end) {}
-
-  /** An XML element with its attributes and children. */
-  static final class Element extends Node {
-    private final String name;
-    private final List<Attribute> attributes;
-    private final List<Node> children;
-    private final int openEnd;
-    private final int closeStart;
-    private Element parent;
-
-    /**
-     * Creates an element and becomes the parent of its child elements.
-     *
-     * @param start offset of the opening angle bracket
-     * @param end offset after the element
-     * @param name tag name
-     * @param attributes attributes in document order
-     * @param children child nodes in document order
-     * @param openEnd offset after the start tag
-     * @param closeStart offset of the end tag
-     */
-    Element(
-        int start,
-        int end,
-        String name,
-        List<Attribute> attributes,
-        List<Node> children,
-        int openEnd,
-        int closeStart) {
-      super(start, end);
-      this.name = name;
-      this.attributes = List.copyOf(attributes);
-      this.children = List.copyOf(children);
-      this.openEnd = openEnd;
-      this.closeStart = closeStart;
-      for (Node child : children) {
-        if (child instanceof Element element) {
-          element.parent = this;
+            ProjectState initial =
+                    ProjectLoader.load(root, options.localRepository(), options.addWrapper());
+            Optional<Verifier.Snapshot> before = Optional.empty();
+            if (options.verify()) {
+                before = Verifier.before(root, options, console);
+            }
+            MigrationResult result = Engine.run(initial, Registry.RULES);
+            Report report = Report.of(options, result);
+            if (options.dryRun()) {
+                console.printReport(report, Optional.of(UnifiedDiff.forResult(initial, result)));
+                return ExitCode.OK;
+            }
+            ProjectWriter.write(root, initial, result.finalState());
+            Optional<Verifier.Outcome> verification = Optional.empty();
+            if (options.verify()) {
+                verification = Optional.of(Verifier.after(root, options, before, result, console));
+            }
+            console.printReport(report.withVerification(verification), Optional.empty());
+            return ExitCode.OK;
         }
-      }
     }
 
-    /**
-     * Returns the element name.
-     *
-     * @return the tag name as written
-     */
-    String name() {
-      return name;
+    // =============================================================================================
+    // 3. RULE REGISTRY - the single list of rules. To add a rule: implement Rule (section 4) and
+    //    add it here. The order matters only for readability of the log: the engine repeats all
+    //    rules until none changes anything, so a rule always sees the effects of earlier ones.
+    // =============================================================================================
+
+    /** The central rule registry. */
+    static final class Registry {
+        /** All rules in execution order. */
+        static final List<Rule> RULES =
+                List.of(
+                        // Maven 4 rejects or warns about these constructs (fix first, on the
+                        // original model)
+                        new DuplicateElementsRule(),
+                        new DuplicateDeclarationsRule(),
+                        new CombineAttributesRule(),
+                        new DeprecatedExpressionsRule(),
+                        new DirectoryExpressionsRule(),
+                        new ParentRelativePathRule(),
+                        new HttpRepositoriesRule(),
+                        new PrerequisitesRule(),
+                        new LifecyclePhasesRule(),
+                        // Model 4.1.0 and the features it enables
+                        new ModelVersionRule(),
+                        new SubprojectsRule(),
+                        new RedundantCoordinatesRule(),
+                        new ParentInferenceRule(),
+                        new ManagedReactorDependenciesRule(),
+                        new ReactorDependencyVersionsRule(),
+                        new SubprojectDiscoveryRule(),
+                        new ModelVersionElementRule(),
+                        new IgnoredElementsRule(),
+                        // Plugins
+                        new ScalaPluginMigrationRule(),
+                        new PluginVersionsRule(),
+                        new PluginDependencyVersionsRule(),
+                        new FlattenPluginRule(),
+                        new AntrunNashornRule(),
+                        new AutomaticModuleNameRule(),
+                        new FilteredBinaryResourcesRule(),
+                        new SuperPomPluginVersionsRule(),
+                        new LifecyclePluginVersionsRule(),
+                        new DefaultPropertiesRule(),
+                        // Java and Maven version requirements
+                        new CompilerLevelFloorRule(),
+                        new EnforcerMavenVersionRule(),
+                        new EnforcerJavaVersionRule(),
+                        // .mvn, wrapper, root marker (after the wrapper, which may create .mvn)
+                        new MavenConfigOptionsRule(),
+                        new MavenWrapperRule(),
+                        new RootDirectoryRule(),
+                        // Files outside the POM/.mvn scope (only to prevent Maven 4 errors)
+                        new CiJavaVersionRule(),
+                        // Detection only
+                        new ExtensionsReviewRule(),
+                        new CiEnvironmentReviewRule(),
+                        new RemovedJdkApisRule(),
+                        new PomReviewRule(),
+                        new SuperPomReviewRule());
+
+        private Registry() {}
     }
 
-    /**
-     * Returns the enclosing element.
-     *
-     * @return the parent, empty for the root element
-     */
-    Optional<Element> parent() {
-      return Optional.ofNullable(parent);
-    }
+    // =============================================================================================
+    // 4a. RULE HELPERS - shared building blocks for rules (pure, no I/O)
+    // =============================================================================================
 
     /**
-     * Returns the attributes.
-     *
-     * @return attributes in document order
+     * Collects the edits a rule makes to one POM, so that each rule emits at most one change per
+     * file. Elements are "claimed" when edited so two decisions never edit the same span twice.
      */
-    List<Attribute> attributes() {
-      return attributes;
-    }
+    static final class PomEditor {
+        private final Pom pom;
+        private final TextEdits edits;
+        private final List<String> details = new ArrayList<>();
+        private final Set<String> verifyKeys = new TreeSet<>();
+        private final Set<Integer> claimed = new HashSet<>();
 
-    /**
-     * Looks up an attribute.
-     *
-     * @param attributeName name as written
-     * @return the attribute if present
-     */
-    Optional<Attribute> attribute(String attributeName) {
-      return attributes.stream().filter(a -> a.name().equals(attributeName)).findFirst();
-    }
-
-    /**
-     * Returns all child nodes.
-     *
-     * @return children in document order, including text and comments
-     */
-    List<Node> children() {
-      return children;
-    }
-
-    /**
-     * Returns the offset after the {@code >} of the start tag.
-     *
-     * @return start of the element content; equal to {@link #end()} for {@code <a/>}
-     */
-    int openEnd() {
-      return openEnd;
-    }
-
-    /**
-     * Returns the offset of the {@code </} of the end tag.
-     *
-     * @return end of the element content; equal to {@link #end()} for {@code <a/>}
-     */
-    int closeStart() {
-      return closeStart;
-    }
-
-    /**
-     * Tells whether the element is written as {@code <a/>}.
-     *
-     * @return true for a self-closing element
-     */
-    boolean selfClosing() {
-      return closeStart == end();
-    }
-
-    /**
-     * Returns the child elements.
-     *
-     * @return child elements in document order
-     */
-    List<Element> elements() {
-      List<Element> result = new ArrayList<>();
-      for (Node child : children) {
-        if (child instanceof Element element) {
-          result.add(element);
+        PomEditor(Pom pom) {
+            this.pom = pom;
+            this.edits = new TextEdits(pom.content().text());
         }
-      }
-      return result;
-    }
 
-    /**
-     * Returns the child elements with a given name.
-     *
-     * @param childName element name
-     * @return matching children in document order
-     */
-    List<Element> elements(String childName) {
-      return elements().stream().filter(e -> e.name().equals(childName)).toList();
-    }
-
-    /**
-     * Returns the first child element with a given name.
-     *
-     * @param childName element name
-     * @return the child if present
-     */
-    Optional<Element> child(String childName) {
-      return elements().stream().filter(e -> e.name().equals(childName)).findFirst();
-    }
-
-    /**
-     * Follows a path of child element names.
-     *
-     * @param path element names, outermost first
-     * @return the element at the end of the path if every step exists
-     */
-    Optional<Element> find(String... path) {
-      Optional<Element> current = Optional.of(this);
-      for (String step : path) {
-        current = current.flatMap(e -> e.child(step));
-      }
-      return current;
-    }
-
-    /**
-     * Returns the direct character data of the element.
-     *
-     * @return decoded text and CDATA of the direct children, trimmed
-     */
-    String text() {
-      StringBuilder result = new StringBuilder();
-      for (Node child : children) {
-        if (child instanceof Text text) {
-          result.append(text.value());
+        /** Returns the POM being edited. */
+        Pom pom() {
+            return pom;
         }
-      }
-      return result.toString().trim();
-    }
 
-    /**
-     * Returns the trimmed text of a child element.
-     *
-     * @param childName element name
-     * @return the text if the child exists (possibly empty)
-     */
-    Optional<String> childText(String childName) {
-      return child(childName).map(Element::text);
-    }
-
-    /**
-     * Returns this element and all elements below it.
-     *
-     * @return elements in document order
-     */
-    Stream<Element> descendants() {
-      return Stream.concat(Stream.of(this), elements().stream().flatMap(Element::descendants));
-    }
-
-    /**
-     * Tells whether the element has any content besides whitespace.
-     *
-     * @return true if there is no child element, comment or non-blank text
-     */
-    boolean isBlank() {
-      for (Node child : children) {
-        boolean blankText = child instanceof Text text && text.value().isBlank();
-        if (!blankText) {
-          return false;
+        /** Returns the raw edit set (for helpers in {@link XmlEdit}). */
+        TextEdits edits() {
+            return edits;
         }
-      }
-      return true;
-    }
 
-    /**
-     * Returns the names of the elements from the root down to this element.
-     *
-     * @return for example {@code project/build/plugins/plugin}
-     */
-    String path() {
-      return parent().map(p -> p.path() + "/" + name).orElse(name);
-    }
-  }
-
-  /** Thrown when a file is not well-formed XML. */
-  static final class XmlSyntaxException extends RuntimeException {
-    private static final long serialVersionUID = 1L;
-
-    /**
-     * Creates the exception.
-     *
-     * @param message position and description of the syntax error
-     */
-    XmlSyntaxException(String message) {
-      super(message);
-    }
-  }
-
-  /**
-   * Parsed XML document that remembers the exact source position of everything.
-   *
-   * <p>Standard XML libraries (DOM, StAX) cannot write a document back without changing quotes,
-   * whitespace inside tags, entity usage or the prolog. This tree is therefore never serialised:
-   * rules derive {@link Edit}s from node positions, and unchanged regions are never rewritten.
-   */
-  static final class XmlDocument {
-    private final String text;
-    private final List<Node> nodes;
-    private final Element root;
-
-    private XmlDocument(String text, List<Node> nodes, Element root) {
-      this.text = text;
-      this.nodes = List.copyOf(nodes);
-      this.root = root;
-    }
-
-    /**
-     * Parses XML text.
-     *
-     * @param text the complete document
-     * @return the syntax tree
-     * @throws XmlSyntaxException if the text is not well-formed or has no root element
-     */
-    static XmlDocument parse(String text) {
-      XmlParser parser = new XmlParser(text);
-      List<Node> nodes = parser.parseDocument();
-      Element root =
-          nodes.stream()
-              .filter(Element.class::isInstance)
-              .map(Element.class::cast)
-              .findFirst()
-              .orElseThrow(() -> new XmlSyntaxException("document has no root element"));
-      return new XmlDocument(text, nodes, root);
-    }
-
-    /**
-     * Returns the source text.
-     *
-     * @return the text the document was parsed from
-     */
-    String text() {
-      return text;
-    }
-
-    /**
-     * Returns the root element.
-     *
-     * @return the document element
-     */
-    Element root() {
-      return root;
-    }
-
-    /**
-     * Returns the top-level nodes.
-     *
-     * @return prolog nodes, the root element and trailing nodes
-     */
-    List<Node> nodes() {
-      return nodes;
-    }
-
-    /**
-     * Converts an offset into a line number.
-     *
-     * @param offset character offset
-     * @return 1-based line number
-     */
-    int lineOf(int offset) {
-      int line = 1;
-      for (int i = 0; i < offset && i < text.length(); i++) {
-        if (text.charAt(i) == '\n') {
-          line++;
+        /** Marks an element as edited; returns false if it already was. */
+        boolean claim(XmlElement element) {
+            return claimed.add(element.start());
         }
-      }
-      return line;
-    }
 
-    /**
-     * Returns the line separator of the document.
-     *
-     * @return {@code "\r\n"} if the document contains one, otherwise {@code "\n"}
-     */
-    String lineSeparator() {
-      return text.contains("\r\n") ? "\r\n" : "\n";
-    }
-
-    /**
-     * Returns the indentation of the line a node starts on.
-     *
-     * @param node any node of this document
-     * @return the leading spaces and tabs of that line
-     */
-    String indentOf(Node node) {
-      int lineStart = text.lastIndexOf('\n', node.start() - 1) + 1;
-      int end = lineStart;
-      while (end < text.length() && (text.charAt(end) == ' ' || text.charAt(end) == '\t')) {
-        end++;
-      }
-      return text.substring(lineStart, end);
-    }
-
-    /**
-     * Detects the indentation step of the document.
-     *
-     * @return the extra indentation of a root child compared to the root, two spaces if unknown
-     */
-    String indentUnit() {
-      String rootIndent = indentOf(root);
-      for (Element child : root.elements()) {
-        String childIndent = indentOf(child);
-        boolean ownLine =
-            text.lastIndexOf('\n', child.start() - 1) + 1 + childIndent.length() == child.start();
-        if (ownLine
-            && childIndent.length() > rootIndent.length()
-            && childIndent.startsWith(rootIndent)) {
-          return childIndent.substring(rootIndent.length());
+        /** Sets the text of an element (once) and records a detail line. */
+        void setText(XmlElement element, String value, String detail) {
+            if (claim(element) && !element.text().equals(value)) {
+                XmlEdit.setText(edits, element, value);
+                note(detail);
+            }
         }
-      }
-      return "  ";
-    }
-  }
 
-  /** Recursive descent parser producing the lossless tree; reports errors with line numbers. */
-  static final class XmlParser {
-    private final String text;
-    private int pos;
-
-    /**
-     * Creates a parser.
-     *
-     * @param text the complete document
-     */
-    XmlParser(String text) {
-      this.text = text;
-    }
-
-    /**
-     * Parses the whole text.
-     *
-     * @return the top-level nodes
-     * @throws XmlSyntaxException if the text is not well-formed
-     */
-    List<Node> parseDocument() {
-      List<Node> nodes = new ArrayList<>();
-      while (pos < text.length()) {
-        nodes.add(parseNode());
-      }
-      return nodes;
-    }
-
-    private Node parseNode() {
-      if (text.startsWith("<!--", pos)) {
-        return new Comment(pos, skipPast("-->", "comment"));
-      }
-      if (text.startsWith("<![CDATA[", pos)) {
-        int start = pos;
-        int end = skipPast("]]>", "CDATA section");
-        return new Text(start, end, text.substring(start + 9, end - 3));
-      }
-      if (text.startsWith("<?", pos)) {
-        return new Markup(pos, skipPast("?>", "processing instruction"));
-      }
-      if (text.startsWith("<!", pos)) {
-        return new Markup(pos, skipDoctype());
-      }
-      if (text.startsWith("<", pos)) {
-        return parseElement();
-      }
-      int start = pos;
-      int next = text.indexOf('<', pos);
-      pos = next < 0 ? text.length() : next;
-      return new Text(start, pos, decodeEntities(text.substring(start, pos)));
-    }
-
-    private int skipPast(String terminator, String what) {
-      int index = text.indexOf(terminator, pos);
-      if (index < 0) {
-        throw error("unterminated " + what);
-      }
-      pos = index + terminator.length();
-      return pos;
-    }
-
-    private int skipDoctype() {
-      int depth = 0;
-      while (pos < text.length()) {
-        char c = text.charAt(pos++);
-        if (c == '[') {
-          depth++;
-        } else if (c == ']') {
-          depth--;
-        } else if (c == '>' && depth <= 0) {
-          return pos;
+        /** Removes an element (once) and records a detail line. */
+        void remove(XmlElement element, String detail) {
+            if (claim(element)) {
+                XmlEdit.remove(edits, element);
+                note(detail);
+            }
         }
-      }
-      throw error("unterminated DOCTYPE");
-    }
 
-    private Element parseElement() {
-      int start = pos;
-      pos++;
-      String name = readName();
-      List<Attribute> attributes = new ArrayList<>();
-      if (parseAttributes(attributes)) {
-        return new Element(start, pos, name, attributes, List.of(), pos, pos);
-      }
-      int openEnd = pos;
-      List<Node> children = parseChildren(name);
-      int closeStart = pos;
-      parseEndTag(name);
-      return new Element(start, pos, name, attributes, children, openEnd, closeStart);
-    }
-
-    /** Parses the attributes and the end of the start tag; returns true for {@code <a/>}. */
-    private boolean parseAttributes(List<Attribute> attributes) {
-      while (true) {
-        skipWhitespace();
-        if (text.startsWith("/>", pos)) {
-          pos += 2;
-          return true;
+        /** Records a detail line with the line number context of the POM. */
+        void note(String detail) {
+            details.add(detail);
         }
-        if (text.startsWith(">", pos)) {
-          pos++;
-          return false;
+
+        /** Records an effective-POM key this edit explains (for --verify). */
+        void key(String key) {
+            verifyKeys.add(key);
         }
-        attributes.add(parseAttribute());
-      }
-    }
 
-    private List<Node> parseChildren(String name) {
-      List<Node> children = new ArrayList<>();
-      while (!text.startsWith("</", pos)) {
-        if (pos >= text.length()) {
-          throw error("element <" + name + "> is never closed");
+        /** Builds the change, or empty when nothing was edited or the text is unchanged. */
+        Optional<Change> toChange(String summary) {
+            if (edits.isEmpty()) {
+                return Optional.empty();
+            }
+            String newText = edits.apply();
+            if (newText.equals(pom.content().text())) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    Change.of(pom.path(), pom.content().withText(newText), summary, details)
+                            .withVerifyKeys(verifyKeys));
         }
-        children.add(parseNode());
-      }
-      return children;
     }
 
-    private void parseEndTag(String name) {
-      pos += 2;
-      String closeName = readName();
-      if (!closeName.equals(name)) {
-        throw error("expected </" + name + "> but found </" + closeName + ">");
-      }
-      skipWhitespace();
-      expect('>');
-    }
+    /** One {@link PomEditor} per POM, turned into changes at the end of a rule. */
+    static final class EditSet {
+        private final Map<String, PomEditor> editors = new LinkedHashMap<>();
 
-    private Attribute parseAttribute() {
-      int attributeStart = pos;
-      while (attributeStart > 0 && Character.isWhitespace(text.charAt(attributeStart - 1))) {
-        attributeStart--;
-      }
-      String name = readName();
-      char quote = parseEqualsAndQuote(name);
-      int valueStart = pos;
-      int valueEnd = text.indexOf(quote, pos);
-      if (valueEnd < 0) {
-        throw error("unterminated value of attribute " + name);
-      }
-      pos = valueEnd + 1;
-      String value = decodeEntities(text.substring(valueStart, valueEnd));
-      return new Attribute(name, value, attributeStart, valueStart, valueEnd, pos);
-    }
-
-    private char parseEqualsAndQuote(String attributeName) {
-      skipWhitespace();
-      expect('=');
-      skipWhitespace();
-      if (pos >= text.length() || (text.charAt(pos) != '"' && text.charAt(pos) != '\'')) {
-        throw error("attribute " + attributeName + " needs a quoted value");
-      }
-      return text.charAt(pos++);
-    }
-
-    private String readName() {
-      int start = pos;
-      while (pos < text.length() && isNameChar(text.charAt(pos))) {
-        pos++;
-      }
-      if (pos == start) {
-        throw error("expected a name");
-      }
-      return text.substring(start, pos);
-    }
-
-    private static boolean isNameChar(char c) {
-      return Character.isLetterOrDigit(c) || c == '_' || c == '-' || c == '.' || c == ':';
-    }
-
-    private void skipWhitespace() {
-      while (pos < text.length() && Character.isWhitespace(text.charAt(pos))) {
-        pos++;
-      }
-    }
-
-    private void expect(char expected) {
-      if (pos >= text.length() || text.charAt(pos) != expected) {
-        throw error("expected '" + expected + "'");
-      }
-      pos++;
-    }
-
-    private XmlSyntaxException error(String message) {
-      int line = 1;
-      int lineStart = 0;
-      int limit = Math.min(pos, text.length());
-      for (int i = 0; i < limit; i++) {
-        if (text.charAt(i) == '\n') {
-          line++;
-          lineStart = i + 1;
+        /** Returns the editor of a POM, creating it on first use. */
+        PomEditor of(Pom pom) {
+            return editors.computeIfAbsent(pom.path(), p -> new PomEditor(pom));
         }
-      }
-      return new XmlSyntaxException(
-          "line " + line + ", column " + (limit - lineStart + 1) + ": " + message);
-    }
 
-    private static final Pattern ENTITY = Pattern.compile("&(#x[0-9A-Fa-f]+|#[0-9]+|[A-Za-z]+);");
-
-    private static final Map<String, String> NAMED_ENTITIES =
-        Map.of("lt", "<", "gt", ">", "amp", "&", "quot", "\"", "apos", "'");
-
-    /**
-     * Resolves the predefined and numeric entity references of XML.
-     *
-     * @param raw text as written in the document
-     * @return decoded text; unknown entity references are kept verbatim
-     */
-    static String decodeEntities(String raw) {
-      if (raw.indexOf('&') < 0) {
-        return raw;
-      }
-      Matcher matcher = ENTITY.matcher(raw);
-      StringBuilder result = new StringBuilder();
-      while (matcher.find()) {
-        matcher.appendReplacement(
-            result, Matcher.quoteReplacement(decodeEntity(matcher.group(1), matcher.group())));
-      }
-      matcher.appendTail(result);
-      return result.toString();
-    }
-
-    private static String decodeEntity(String name, String verbatim) {
-      if (name.startsWith("#x")) {
-        return new String(Character.toChars(Integer.parseInt(name.substring(2), 16)));
-      }
-      if (name.startsWith("#")) {
-        return new String(Character.toChars(Integer.parseInt(name.substring(1))));
-      }
-      return NAMED_ENTITIES.getOrDefault(name, verbatim);
-    }
-  }
-
-  /**
-   * A small XML fragment to insert into a document; rendered with the document's own indentation
-   * and line separator so that inserted text looks like the surrounding text.
-   *
-   * @param name element name, or empty for a comment
-   * @param text text content of a leaf element, or the comment text
-   * @param children child fragments; a fragment with children ignores {@code text}
-   */
-  record Snippet(String name, String text, List<Snippet> children) {
-
-    /**
-     * Creates an element that only contains text.
-     *
-     * @param name element name
-     * @param text unescaped text content
-     * @return the fragment
-     */
-    static Snippet leaf(String name, String text) {
-      return new Snippet(name, text, List.of());
-    }
-
-    /**
-     * Creates an element that contains other elements.
-     *
-     * @param name element name
-     * @param children child fragments, in order
-     * @return the fragment
-     */
-    static Snippet node(String name, Snippet... children) {
-      return new Snippet(name, "", List.of(children));
-    }
-
-    /**
-     * Creates an element that contains other elements.
-     *
-     * @param name element name
-     * @param children child fragments, in order
-     * @return the fragment
-     */
-    static Snippet node(String name, List<Snippet> children) {
-      return new Snippet(name, "", List.copyOf(children));
-    }
-
-    /**
-     * Creates a comment.
-     *
-     * @param text comment text without the delimiters
-     * @return the fragment
-     */
-    static Snippet comment(String text) {
-      return new Snippet("", text, List.of());
-    }
-
-    /**
-     * Renders the fragment.
-     *
-     * @param indent indentation of the line the fragment starts on (not emitted for line one)
-     * @param unit one indentation step
-     * @param eol line separator
-     * @return XML text without leading indentation and without trailing line separator
-     */
-    String render(String indent, String unit, String eol) {
-      if (name.isEmpty()) {
-        return "<!-- " + text + " -->";
-      }
-      if (children.isEmpty()) {
-        return text.isEmpty()
-            ? "<" + name + "/>"
-            : "<" + name + ">" + escape(text) + "</" + name + ">";
-      }
-      StringBuilder result = new StringBuilder("<" + name + ">");
-      for (Snippet child : children) {
-        result
-            .append(eol)
-            .append(indent)
-            .append(unit)
-            .append(child.render(indent + unit, unit, eol));
-      }
-      return result.append(eol).append(indent).append("</").append(name).append(">").toString();
-    }
-
-    /**
-     * Escapes text for use as element content or attribute value.
-     *
-     * @param raw unescaped text
-     * @return text with {@code &}, {@code <}, {@code >} and {@code "} escaped
-     */
-    static String escape(String raw) {
-      return raw.replace("&", "&amp;")
-          .replace("<", "&lt;")
-          .replace(">", "&gt;")
-          .replace("\"", "&quot;");
-    }
-  }
-
-  /**
-   * An XML file of the project plus factory methods for format preserving edits.
-   *
-   * <p>All methods are pure: they return {@link Edit}s and never modify anything.
-   */
-  static class XmlFile {
-    private final String path;
-    private final XmlDocument document;
-
-    /**
-     * Creates the file view.
-     *
-     * @param path project relative path
-     * @param document the parsed content
-     */
-    XmlFile(String path, XmlDocument document) {
-      this.path = path;
-      this.document = document;
-    }
-
-    /**
-     * Returns the file path.
-     *
-     * @return project relative path with {@code /} separators
-     */
-    String path() {
-      return path;
-    }
-
-    /**
-     * Returns the parsed document.
-     *
-     * @return the syntax tree
-     */
-    XmlDocument document() {
-      return document;
-    }
-
-    /**
-     * Returns the root element.
-     *
-     * @return the document element
-     */
-    Element root() {
-      return document.root();
-    }
-
-    /**
-     * Returns the line a node starts on.
-     *
-     * @param node a node of this file
-     * @return 1-based line number
-     */
-    int line(Node node) {
-      return document.lineOf(node.start());
-    }
-
-    /**
-     * Replaces the content of an element with text.
-     *
-     * @param element the element to change
-     * @param value unescaped new text
-     * @return the edit
-     */
-    Edit setText(Element element, String value) {
-      String escaped = Snippet.escape(value);
-      if (element.selfClosing()) {
-        String open = document.text().substring(element.start(), element.end() - 2).stripTrailing();
-        return new Edit(
-            path,
-            element.start(),
-            element.end(),
-            open + ">" + escaped + "</" + element.name() + ">");
-      }
-      return new Edit(path, element.openEnd(), element.closeStart(), escaped);
-    }
-
-    /**
-     * Renames an element, keeping attributes and content.
-     *
-     * @param element the element to rename
-     * @param newName the new tag name
-     * @return one edit for the start tag and, unless self-closing, one for the end tag
-     */
-    List<Edit> rename(Element element, String newName) {
-      List<Edit> edits = new ArrayList<>();
-      int nameStart = element.start() + 1;
-      edits.add(new Edit(path, nameStart, nameStart + element.name().length(), newName));
-      if (!element.selfClosing()) {
-        int closeName = element.closeStart() + 2;
-        edits.add(new Edit(path, closeName, closeName + element.name().length(), newName));
-      }
-      return edits;
-    }
-
-    /**
-     * Removes an element.
-     *
-     * <p>If the element is alone on its lines, the whole lines are removed, and a blank line that
-     * would be left dangling (after the parent's start tag, or doubling another blank line) is
-     * removed with it. Otherwise only the element itself is removed.
-     *
-     * @param element the element to remove
-     * @return the edit
-     */
-    Edit remove(Element element) {
-      String text = document.text();
-      int start = element.start();
-      while (start > 0 && isBlank(text.charAt(start - 1))) {
-        start--;
-      }
-      int end = element.end();
-      while (end < text.length() && isBlank(text.charAt(end))) {
-        end++;
-      }
-      boolean startsLine = start == 0 || text.charAt(start - 1) == '\n';
-      boolean endsLine =
-          end == text.length() || text.charAt(end) == '\n' || text.startsWith("\r\n", end);
-      if (!startsLine || !endsLine) {
-        return new Edit(path, element.start(), element.end(), "");
-      }
-      end = afterLineBreak(text, end);
-      boolean firstChild = element.parent().map(p -> p.elements().get(0) == element).orElse(false);
-      boolean blankBefore = firstChild || blankLineEndsAt(text, start);
-      if (blankBefore && blankLineStartsAt(text, end)) {
-        end = afterLineBreak(text, lineEnd(text, end));
-      }
-      return new Edit(path, start, end, "");
-    }
-
-    private static boolean isBlank(char c) {
-      return c == ' ' || c == '\t';
-    }
-
-    private static int lineEnd(String text, int from) {
-      int index = from;
-      while (index < text.length() && text.charAt(index) != '\n' && text.charAt(index) != '\r') {
-        index++;
-      }
-      return index;
-    }
-
-    private static int afterLineBreak(String text, int index) {
-      if (text.startsWith("\r\n", index)) {
-        return index + 2;
-      }
-      return index < text.length() && text.charAt(index) == '\n' ? index + 1 : index;
-    }
-
-    private static boolean blankLineStartsAt(String text, int lineStart) {
-      if (lineStart >= text.length()) {
-        return false;
-      }
-      int end = lineEnd(text, lineStart);
-      return end < text.length() && text.substring(lineStart, end).isBlank();
-    }
-
-    private static boolean blankLineEndsAt(String text, int lineStart) {
-      if (lineStart < 2) {
-        return false;
-      }
-      int previousEnd = lineStart - 1;
-      if (previousEnd > 0 && text.charAt(previousEnd - 1) == '\r') {
-        previousEnd--;
-      }
-      int previousStart = text.lastIndexOf('\n', previousEnd - 1) + 1;
-      return text.substring(previousStart, previousEnd).isBlank();
-    }
-
-    /**
-     * Removes an attribute including the whitespace in front of it.
-     *
-     * @param attribute the attribute to remove
-     * @return the edit
-     */
-    Edit removeAttribute(Attribute attribute) {
-      return new Edit(path, attribute.start(), attribute.end(), "");
-    }
-
-    /**
-     * Sets an attribute, adding it after the existing attributes if it is missing.
-     *
-     * @param element the element to change
-     * @param name attribute name
-     * @param value unescaped attribute value
-     * @return the edit
-     */
-    Edit setAttribute(Element element, String name, String value) {
-      Optional<Attribute> existing = element.attribute(name);
-      if (existing.isPresent()) {
-        return new Edit(
-            path, existing.get().valueStart(), existing.get().valueEnd(), Snippet.escape(value));
-      }
-      List<Attribute> attributes = element.attributes();
-      int at =
-          attributes.isEmpty()
-              ? element.start() + 1 + element.name().length()
-              : attributes.get(attributes.size() - 1).end();
-      return new Edit(path, at, at, " " + name + "=\"" + Snippet.escape(value) + "\"");
-    }
-
-    /**
-     * Adds a fragment as the last child of an element.
-     *
-     * @param parent the element that receives the child
-     * @param snippet the fragment to add
-     * @return the edit
-     */
-    Edit appendChild(Element parent, Snippet snippet) {
-      return appendChildren(parent, List.of(snippet));
-    }
-
-    /**
-     * Adds several fragments as the last children of an element.
-     *
-     * @param parent the element that receives the children
-     * @param snippets the fragments to add, in order; at least one
-     * @return the edit
-     */
-    Edit appendChildren(Element parent, List<Snippet> snippets) {
-      String unit = document.indentUnit();
-      String childIndent = childIndent(parent);
-      String separator = document.lineSeparator() + childIndent;
-      String rendered =
-          snippets.stream()
-              .map(s -> s.render(childIndent, unit, document.lineSeparator()))
-              .collect(Collectors.joining(separator));
-      return appendRendered(parent, rendered);
-    }
-
-    /**
-     * Copies existing nodes of this file to the end of an element, keeping their exact source.
-     *
-     * @param parent the element that receives the copies
-     * @param nodes the nodes to copy, in order; at least one
-     * @return the edit
-     */
-    Edit appendSources(Element parent, List<? extends Node> nodes) {
-      String separator = document.lineSeparator() + childIndent(parent);
-      return appendRendered(
-          parent, nodes.stream().map(this::source).collect(Collectors.joining(separator)));
-    }
-
-    private String childIndent(Element parent) {
-      List<Element> siblings = parent.elements();
-      return siblings.isEmpty()
-          ? document.indentOf(parent) + document.indentUnit()
-          : document.indentOf(siblings.get(0));
-    }
-
-    private Edit appendRendered(Element parent, String rendered) {
-      String eol = document.lineSeparator();
-      String parentIndent = document.indentOf(parent);
-      String childIndent = childIndent(parent);
-      if (parent.selfClosing()) {
-        String open =
-            document.text().substring(parent.start(), parent.end() - 2).stripTrailing() + ">";
-        String replacement =
-            open + eol + childIndent + rendered + eol + parentIndent + "</" + parent.name() + ">";
-        return new Edit(path, parent.start(), parent.end(), replacement);
-      }
-      Optional<Node> last = lastStructuralChild(parent);
-      if (last.isPresent()) {
-        return new Edit(path, last.get().end(), last.get().end(), eol + childIndent + rendered);
-      }
-      String content = eol + childIndent + rendered + eol + parentIndent;
-      return new Edit(path, parent.openEnd(), parent.closeStart(), content);
-    }
-
-    private static Optional<Node> lastStructuralChild(Element parent) {
-      Node last = null;
-      for (Node child : parent.children()) {
-        boolean blankText = child instanceof Text text && text.value().isBlank();
-        if (!blankText) {
-          last = child;
+        /** Returns the changes of all edited POMs. */
+        List<Change> changes(String summary) {
+            List<Change> result = new ArrayList<>();
+            for (PomEditor editor : editors.values()) {
+                editor.toChange(summary).ifPresent(result::add);
+            }
+            return result;
         }
-      }
-      return Optional.ofNullable(last);
     }
 
     /**
-     * Adds a fragment directly after an existing element, on a new line with the same indentation.
-     *
-     * @param sibling the element after which to insert
-     * @param snippet the fragment to add
-     * @return the edit
+     * Base class for rules that look at each POM independently. Subclasses implement {@link #edit};
+     * this class turns the edits into one change per POM.
      */
-    Edit insertAfter(Element sibling, Snippet snippet) {
-      String indent = document.indentOf(sibling);
-      String rendered = snippet.render(indent, document.indentUnit(), document.lineSeparator());
-      return new Edit(
-          path, sibling.end(), sibling.end(), document.lineSeparator() + indent + rendered);
-    }
-
-    /**
-     * Adds a fragment directly before an existing element, on its own line.
-     *
-     * @param sibling the element before which to insert
-     * @param snippet the fragment to add
-     * @return the edit
-     */
-    Edit insertBefore(Element sibling, Snippet snippet) {
-      String indent = document.indentOf(sibling);
-      String rendered = snippet.render(indent, document.indentUnit(), document.lineSeparator());
-      return new Edit(
-          path, sibling.start(), sibling.start(), rendered + document.lineSeparator() + indent);
-    }
-
-    /**
-     * Adds a child after the last existing child with one of the given names, or as the first child
-     * if none of them exists. Used to put new elements where readers expect them.
-     *
-     * @param parent the element that receives the child
-     * @param predecessors names of elements the new child should follow, in any order
-     * @param snippet the fragment to add
-     * @return the edit
-     */
-    Edit insertChildAfter(Element parent, Set<String> predecessors, Snippet snippet) {
-      Element anchor = null;
-      for (Element child : parent.elements()) {
-        if (predecessors.contains(child.name())) {
-          anchor = child;
+    abstract static class PerPomRule implements Rule {
+        @Override
+        public final List<Change> apply(ProjectState state) {
+            EditSet set = new EditSet();
+            for (Pom pom : state.poms().all()) {
+                edit(state, pom, set.of(pom));
+            }
+            return set.changes(info().title());
         }
-      }
-      if (anchor != null) {
-        return insertAfter(anchor, snippet);
-      }
-      List<Element> siblings = parent.elements();
-      return siblings.isEmpty()
-          ? appendChild(parent, snippet)
-          : insertBefore(siblings.get(0), snippet);
+
+        /** Records the edits for one POM. */
+        abstract void edit(ProjectState state, Pom pom, PomEditor editor);
     }
 
     /**
-     * Replaces an element with a fragment.
+     * Where a value used by a POM is defined: either literally in an element, or in a {@code
+     * <properties>} entry of the POM or a local ancestor.
      *
-     * @param element the element to replace
-     * @param snippet the replacement
-     * @return the edit
+     * @param pom the POM that holds the defining element
+     * @param element the element whose text defines the value
+     * @param property the property name when the value comes from a property
      */
-    Edit replace(Element element, Snippet snippet) {
-      String indent = document.indentOf(element);
-      String rendered = snippet.render(indent, document.indentUnit(), document.lineSeparator());
-      return new Edit(path, element.start(), element.end(), rendered);
-    }
+    record ValueSite(Pom pom, XmlElement element, Optional<String> property) {
 
-    /**
-     * Returns the source text of a node.
-     *
-     * @param node a node of this file
-     * @return the exact characters the node covers
-     */
-    String source(Node node) {
-      return document.text().substring(node.start(), node.end());
-    }
-  }
-
-  // Section 4: Project model
-
-  /** Pure helpers for project relative paths that always use {@code /} as separator. */
-  static final class ProjectPaths {
-    private ProjectPaths() {}
-
-    /**
-     * Resolves a relative path against a directory and normalises the result.
-     *
-     * @param directory project relative directory, empty for the project directory itself
-     * @param relative path relative to {@code directory}; back slashes are accepted
-     * @return the normalised path; it starts with {@code ../} if it leaves the project directory
-     */
-    static String resolve(String directory, String relative) {
-      Deque<String> segments = new ArrayDeque<>();
-      int escapes = 0;
-      String joined = directory.isEmpty() ? relative : directory + "/" + relative;
-      for (String segment : joined.replace('\\', '/').split("/")) {
-        if (segment.isEmpty() || segment.equals(".")) {
-          continue;
+        /**
+         * Finds where the value of {@code element} (in {@code pom}) is defined. A literal value is
+         * defined by the element itself; {@code ${name}} by the nearest local POM (the POM itself,
+         * then its local ancestors) that declares the property in its project-level properties.
+         * Returns empty for complex expressions or properties defined outside the project.
+         */
+        static Optional<ValueSite> of(PomIndex index, Pom pom, XmlElement element) {
+            return of(index, pom, element, 0);
         }
-        if (!segment.equals("..")) {
-          segments.addLast(segment);
-        } else if (segments.isEmpty()) {
-          escapes++;
-        } else {
-          segments.removeLast();
-        }
-      }
-      return "../".repeat(escapes) + String.join("/", segments);
-    }
 
-    /**
-     * Returns the directory part of a path.
-     *
-     * @param path project relative file path
-     * @return the containing directory, empty for a file in the project directory
-     */
-    static String directory(String path) {
-      int slash = path.lastIndexOf('/');
-      return slash < 0 ? "" : path.substring(0, slash);
-    }
-
-    /**
-     * Returns the last segment of a path.
-     *
-     * @param path project relative path
-     * @return the file or directory name
-     */
-    static String name(String path) {
-      return path.substring(path.lastIndexOf('/') + 1);
-    }
-
-    /**
-     * Computes the relative path from one directory to a file.
-     *
-     * @param fromDirectory project relative directory to start from
-     * @param toFile project relative file to reach
-     * @return a path using {@code ..} segments where needed
-     */
-    static String relativize(String fromDirectory, String toFile) {
-      List<String> from = fromDirectory.isEmpty() ? List.of() : List.of(fromDirectory.split("/"));
-      List<String> to = List.of(toFile.split("/"));
-      int common = 0;
-      while (common < from.size()
-          && common < to.size() - 1
-          && from.get(common).equals(to.get(common))) {
-        common++;
-      }
-      String up = "../".repeat(from.size() - common);
-      return up + String.join("/", to.subList(common, to.size()));
-    }
-
-    /**
-     * Tells whether a path leaves the project directory.
-     *
-     * @param path normalised project relative path
-     * @return true if the path starts with a {@code ..} segment
-     */
-    static boolean isOutside(String path) {
-      return path.equals("..") || path.startsWith("../");
-    }
-  }
-
-  /** Where a POM was read from; only {@link #PROJECT} POMs may be edited. */
-  enum Origin {
-    /** A POM inside the project directory that this run migrates. */
-    PROJECT,
-    /** A POM on disk outside the project directory, reached through {@code relativePath}. */
-    OUTSIDE,
-    /** A POM from the local repository. */
-    REPOSITORY
-  }
-
-  /** The section of a POM a plugin is declared in. */
-  enum PluginSection {
-    /** {@code build/plugins}: the plugin takes part in the build. */
-    BUILD,
-    /** {@code build/pluginManagement/plugins}: defaults for the plugin, if it is used. */
-    MANAGEMENT,
-    /** {@code reporting/plugins}: the plugin produces a site report. */
-    REPORTING
-  }
-
-  /**
-   * A {@code <plugin>} declaration.
-   *
-   * @param element the {@code <plugin>} element
-   * @param groupId the group id, defaulted to {@code org.apache.maven.plugins}
-   * @param artifactId the artifact id, empty if missing
-   * @param section where the plugin is declared
-   * @param inProfile whether the declaration is inside a profile
-   */
-  record PluginDeclaration(
-      Element element,
-      String groupId,
-      String artifactId,
-      PluginSection section,
-      boolean inProfile) {
-
-    /**
-     * Returns the plugin key.
-     *
-     * @return {@code groupId:artifactId}
-     */
-    String key() {
-      return groupId + ":" + artifactId;
-    }
-
-    /**
-     * Returns the version element of the declaration.
-     *
-     * @return the {@code <version>} child if present
-     */
-    Optional<Element> version() {
-      return element.child("version");
-    }
-  }
-
-  /** A POM file with convenient, read-only access to the parts of the model the rules need. */
-  static final class Pom extends XmlFile {
-    private final Origin origin;
-
-    /**
-     * Creates a POM view.
-     *
-     * @param path path used in messages and edits
-     * @param document the parsed content
-     * @param origin where the POM comes from
-     */
-    Pom(String path, XmlDocument document, Origin origin) {
-      super(path, document);
-      this.origin = origin;
-    }
-
-    /**
-     * Parses a POM.
-     *
-     * @param path path used in messages and edits
-     * @param text POM content
-     * @param origin where the POM comes from
-     * @return the POM
-     * @throws MigrationException if the text is not well-formed XML or not a {@code <project>}
-     */
-    static Pom parse(String path, String text, Origin origin) {
-      try {
-        XmlDocument document = XmlDocument.parse(text);
-        if (!document.root().name().equals("project")) {
-          throw new MigrationException(
-              path + ": root element is <" + document.root().name() + ">, expected <project>.");
-        }
-        return new Pom(path, document, origin);
-      } catch (XmlSyntaxException e) {
-        throw new MigrationException(path + ": not well-formed XML (" + e.getMessage() + ").", e);
-      }
-    }
-
-    /**
-     * Returns where the POM was read from.
-     *
-     * @return the origin
-     */
-    Origin origin() {
-      return origin;
-    }
-
-    /**
-     * Returns the directory of the POM.
-     *
-     * @return project relative directory, empty for the project directory
-     */
-    String directory() {
-      return ProjectPaths.directory(path());
-    }
-
-    /**
-     * Returns the {@code <parent>} element.
-     *
-     * @return the element if the POM has a parent
-     */
-    Optional<Element> parentElement() {
-      return root().child("parent");
-    }
-
-    /**
-     * Returns the artifact id.
-     *
-     * @return the text of {@code <artifactId>}, empty if missing
-     */
-    String artifactId() {
-      return root().childText("artifactId").orElse("");
-    }
-
-    /**
-     * Returns the packaging.
-     *
-     * @return the text of {@code <packaging>}, {@code jar} if missing
-     */
-    String packaging() {
-      return root().childText("packaging").filter(p -> !p.isEmpty()).orElse("jar");
-    }
-
-    /**
-     * Returns the model version the POM declares.
-     *
-     * @return the version from {@code <modelVersion>}, else from the namespace, else 4.0.0
-     */
-    String modelVersion() {
-      Optional<String> declared = root().childText("modelVersion").filter(v -> !v.isEmpty());
-      if (declared.isPresent()) {
-        return declared.get();
-      }
-      return root()
-          .attribute("xmlns")
-          .map(Attribute::value)
-          .filter(ns -> ns.startsWith(POM_NAMESPACE_PREFIX))
-          .map(ns -> ns.substring(POM_NAMESPACE_PREFIX.length()))
-          .orElse(LEGACY_MODEL_VERSION);
-    }
-
-    /**
-     * Returns the properties declared at the top level of the POM.
-     *
-     * @return property name to raw (uninterpolated) value; profile properties are not included
-     */
-    Map<String, String> properties() {
-      Map<String, String> result = new LinkedHashMap<>();
-      root()
-          .child("properties")
-          .ifPresent(p -> p.elements().forEach(e -> result.put(e.name(), e.text())));
-      return result;
-    }
-
-    /**
-     * Returns the names of the properties any profile of this POM sets.
-     *
-     * @return property names
-     */
-    Set<String> profileProperties() {
-      Set<String> result = new HashSet<>();
-      for (Element profile : profiles()) {
-        profile.child("properties").ifPresent(p -> p.elements().forEach(e -> result.add(e.name())));
-      }
-      return result;
-    }
-
-    /**
-     * Returns the profiles.
-     *
-     * @return the {@code <profile>} elements
-     */
-    List<Element> profiles() {
-      return root().child("profiles").map(p -> p.elements("profile")).orElse(List.of());
-    }
-
-    /**
-     * Returns every element that can hold dependencies, a build and modules: the project itself and
-     * each profile.
-     *
-     * @return the root element followed by the profile elements
-     */
-    List<Element> modelBases() {
-      List<Element> result = new ArrayList<>();
-      result.add(root());
-      result.addAll(profiles());
-      return result;
-    }
-
-    /**
-     * Returns all plugin declarations of the POM, including those in profiles.
-     *
-     * @return plugin declarations in document order
-     */
-    List<PluginDeclaration> plugins() {
-      List<PluginDeclaration> result = new ArrayList<>();
-      for (Element base : modelBases()) {
-        boolean inProfile = base != root();
-        addPlugins(result, base.find("build", "plugins"), PluginSection.BUILD, inProfile);
-        addPlugins(
-            result,
-            base.find("build", "pluginManagement", "plugins"),
-            PluginSection.MANAGEMENT,
-            inProfile);
-        addPlugins(result, base.find("reporting", "plugins"), PluginSection.REPORTING, inProfile);
-      }
-      return result;
-    }
-
-    private static void addPlugins(
-        List<PluginDeclaration> target,
-        Optional<Element> container,
-        PluginSection section,
-        boolean inProfile) {
-      for (Element plugin : container.map(c -> c.elements("plugin")).orElse(List.of())) {
-        String groupId =
-            plugin.childText("groupId").filter(g -> !g.isEmpty()).orElse(DEFAULT_PLUGIN_GROUP);
-        String artifactId = plugin.childText("artifactId").orElse("");
-        target.add(new PluginDeclaration(plugin, groupId, artifactId, section, inProfile));
-      }
-    }
-
-    /**
-     * Returns every {@code <dependencies>} list of the model: project and profile dependencies, and
-     * the lists inside {@code <dependencyManagement>}.
-     *
-     * @return the {@code <dependencies>} elements
-     */
-    List<Element> dependencyLists() {
-      List<Element> result = new ArrayList<>();
-      for (Element base : modelBases()) {
-        base.child("dependencies").ifPresent(result::add);
-        base.find("dependencyManagement", "dependencies").ifPresent(result::add);
-      }
-      return result;
-    }
-
-    /**
-     * Returns the entries that list subprojects, under either name and including profiles.
-     *
-     * @return {@code <module>} and {@code <subproject>} elements
-     */
-    List<Element> moduleEntries() {
-      List<Element> result = new ArrayList<>();
-      for (Element base : modelBases()) {
-        base.child("modules").ifPresent(m -> result.addAll(m.elements("module")));
-        base.child("subprojects").ifPresent(m -> result.addAll(m.elements("subproject")));
-      }
-      return result;
-    }
-  }
-
-  /** How the parent of a POM is found. */
-  enum ParentKind {
-    /** The POM has no {@code <parent>}. */
-    NONE,
-    /** The parent is one of the POMs this run migrates. */
-    IN_PROJECT,
-    /** The parent is a file outside the project directory. */
-    OUTSIDE,
-    /** The parent was found in the local repository. */
-    REPOSITORY,
-    /** The parent could not be found offline; everything inherited from it is unknown. */
-    UNRESOLVED
-  }
-
-  /**
-   * The resolved parent of a POM.
-   *
-   * @param kind how the parent was found
-   * @param pom the parent POM, empty for {@link ParentKind#NONE} and {@link ParentKind#UNRESOLVED}
-   * @param viaRelativePath whether the file at {@code relativePath} (explicit or the default {@code
-   *     ../pom.xml}) is this parent, which is what Maven's parent inference relies on
-   */
-  record ParentLink(ParentKind kind, Optional<Pom> pom, boolean viaRelativePath) {
-    /** The link of a POM without parent. */
-    static final ParentLink NONE = new ParentLink(ParentKind.NONE, Optional.empty(), false);
-
-    /** The link of a POM whose parent could not be found. */
-    static final ParentLink UNRESOLVED =
-        new ParentLink(ParentKind.UNRESOLVED, Optional.empty(), false);
-  }
-
-  /**
-   * Read-only facts about everything that is not an editable file of the project.
-   *
-   * <p>Rules get these facts only through this interface, so they stay testable without a file
-   * system: tests pass an in-memory implementation.
-   */
-  interface Surroundings {
-    /**
-     * Reads a file by a path relative to the project directory; the path may leave the project
-     * directory. Used for parent POMs referenced through {@code relativePath}.
-     *
-     * @param path normalised path relative to the project directory
-     * @return the file content, empty if it does not exist or cannot be read
-     */
-    Optional<String> readFile(String path);
-
-    /**
-     * Reads a POM from the local repository.
-     *
-     * @param groupId group id
-     * @param artifactId artifact id
-     * @param version literal version
-     * @return the POM content, empty if the local repository does not contain it
-     */
-    Optional<String> repositoryPom(String groupId, String artifactId, String version);
-
-    /**
-     * Determines the Java version an artifact in the local repository needs at run time.
-     *
-     * @param groupId group id
-     * @param artifactId artifact id
-     * @param version literal version
-     * @return the feature version (8, 11, 17, ...), empty if the artifact is not available
-     */
-    OptionalInt requiredJava(String groupId, String artifactId, String version);
-
-    /**
-     * Lists the lower-case file extensions found below a directory of the project.
-     *
-     * @param directory project relative directory
-     * @return extensions without the dot; empty if the directory does not exist
-     */
-    Set<String> fileExtensionsBelow(String directory);
-
-    /**
-     * Returns files that are out of scope for editing but may pin a Maven or Java version, such as
-     * CI workflows and Dockerfiles.
-     *
-     * @return project relative path to content
-     */
-    Map<String, String> contextFiles();
-
-    /**
-     * Returns the {@code pom.xml} files that exist in the project directory but are not part of the
-     * build (test fixtures, archetype templates, build output).
-     *
-     * @return project relative paths
-     */
-    Set<String> unmanagedPoms();
-
-    /**
-     * Returns the names of the direct subdirectories of a project directory that contain a {@code
-     * pom.xml}; this is what Maven 4 subproject discovery sees.
-     *
-     * @param directory project relative directory
-     * @return directory names
-     */
-    Set<String> subdirectoriesWithPom(String directory);
-  }
-
-  /** Surroundings that know nothing; the base for tests and for projects without context. */
-  static class NoSurroundings implements Surroundings {
-    @Override
-    public Optional<String> readFile(String path) {
-      return Optional.empty();
-    }
-
-    @Override
-    public Optional<String> repositoryPom(String groupId, String artifactId, String version) {
-      return Optional.empty();
-    }
-
-    @Override
-    public OptionalInt requiredJava(String groupId, String artifactId, String version) {
-      return OptionalInt.empty();
-    }
-
-    @Override
-    public Set<String> fileExtensionsBelow(String directory) {
-      return Set.of();
-    }
-
-    @Override
-    public Map<String, String> contextFiles() {
-      return Map.of();
-    }
-
-    @Override
-    public Set<String> unmanagedPoms() {
-      return Set.of();
-    }
-
-    @Override
-    public Set<String> subdirectoriesWithPom(String directory) {
-      return Set.of();
-    }
-  }
-
-  /**
-   * Immutable snapshot of a project: the editable files, the parsed POMs and their relations.
-   *
-   * <p>A changed project is a new instance ({@link #with(List)}); rules can therefore never see
-   * half-applied changes, and the original snapshot stays available for the diff.
-   */
-  static final class Project {
-    private static final String ROOT_POM = "pom.xml";
-    private static final Pattern EXPRESSION = Pattern.compile("\\$\\{([^${}]+)}");
-    private static final int MAX_DEPTH = 32;
-
-    private final Map<String, TextFile> files;
-    private final Surroundings surroundings;
-    private final Map<String, Pom> poms;
-    private final Map<String, ParentLink> parents = new HashMap<>();
-    private final Map<String, Optional<Pom>> externalPoms = new HashMap<>();
-    private final Map<String, Object> derived = new HashMap<>();
-
-    private Project(
-        Map<String, TextFile> files, Surroundings surroundings, Map<String, Pom> reusable) {
-      this.files = Collections.unmodifiableMap(new TreeMap<>(files));
-      this.surroundings = surroundings;
-      Map<String, Pom> parsed = new TreeMap<>();
-      for (TextFile file : this.files.values()) {
-        if (ProjectPaths.name(file.path()).equals(ROOT_POM)) {
-          Pom reused = reusable.get(file.path());
-          boolean unchanged = reused != null && reused.document().text().equals(file.text());
-          parsed.put(
-              file.path(),
-              unchanged ? reused : Pom.parse(file.path(), file.text(), Origin.PROJECT));
-        }
-      }
-      this.poms = Collections.unmodifiableMap(parsed);
-    }
-
-    /**
-     * Creates a project snapshot.
-     *
-     * @param files the editable files; every file named {@code pom.xml} is parsed as a POM
-     * @param surroundings read-only facts about everything else
-     * @return the project
-     * @throws MigrationException if a POM is not well-formed
-     */
-    static Project of(Collection<TextFile> files, Surroundings surroundings) {
-      Map<String, TextFile> byPath = new TreeMap<>();
-      files.forEach(f -> byPath.put(f.path(), f));
-      return new Project(byPath, surroundings, Map.of());
-    }
-
-    /**
-     * Returns a new snapshot with changes applied.
-     *
-     * @param changes non-conflicting changes
-     * @return the changed project; this instance is not modified
-     */
-    Project with(List<Change> changes) {
-      Map<String, TextFile> updated = new TreeMap<>(files);
-      Map<String, List<Edit>> editsByFile = new LinkedHashMap<>();
-      for (Change change : changes) {
-        if (change instanceof Edit edit) {
-          editsByFile.computeIfAbsent(edit.file(), f -> new ArrayList<>()).add(edit);
-        } else if (change instanceof NewFile created) {
-          updated.put(
-              created.file(),
-              new TextFile(created.file(), created.content(), StandardCharsets.UTF_8, Bom.NONE));
-        }
-      }
-      for (Map.Entry<String, List<Edit>> entry : editsByFile.entrySet()) {
-        TextFile file = updated.get(entry.getKey());
-        if (file == null) {
-          throw new IllegalStateException("Edit for unknown file " + entry.getKey());
-        }
-        updated.put(file.path(), file.withText(Edits.apply(file.text(), entry.getValue())));
-      }
-      return new Project(updated, surroundings, poms);
-    }
-
-    /**
-     * Returns the editable files.
-     *
-     * @return files by project relative path, sorted by path
-     */
-    Map<String, TextFile> files() {
-      return files;
-    }
-
-    /**
-     * Returns an editable file.
-     *
-     * @param path project relative path
-     * @return the file if the project has it
-     */
-    Optional<TextFile> file(String path) {
-      return Optional.ofNullable(files.get(path));
-    }
-
-    /**
-     * Returns the facts about everything outside the editable files.
-     *
-     * @return the surroundings
-     */
-    Surroundings surroundings() {
-      return surroundings;
-    }
-
-    /**
-     * Returns the POMs this run migrates.
-     *
-     * @return POMs sorted by path
-     */
-    Collection<Pom> poms() {
-      return poms.values();
-    }
-
-    /**
-     * Returns a POM of the project.
-     *
-     * @param path project relative path
-     * @return the POM if it exists
-     */
-    Optional<Pom> pom(String path) {
-      return Optional.ofNullable(poms.get(path));
-    }
-
-    /**
-     * Returns the POM in the project directory itself.
-     *
-     * @return {@code pom.xml} if it exists
-     */
-    Optional<Pom> rootPom() {
-      return pom(ROOT_POM);
-    }
-
-    /**
-     * Parses an editable XML file that is not a POM, such as {@code .mvn/extensions.xml}.
-     *
-     * @param path project relative path
-     * @return the parsed file, empty if the file is missing
-     * @throws MigrationException if the file is not well-formed
-     */
-    Optional<XmlFile> xml(String path) {
-      return file(path).map(Project::parseXml);
-    }
-
-    private static XmlFile parseXml(TextFile file) {
-      try {
-        return new XmlFile(file.path(), XmlDocument.parse(file.text()));
-      } catch (XmlSyntaxException e) {
-        throw new MigrationException(
-            file.path() + ": not well-formed XML (" + e.getMessage() + ").", e);
-      }
-    }
-
-    // ---- modules ------------------------------------------------------------------------------
-
-    /**
-     * Resolves a module entry to the POM it refers to.
-     *
-     * @param pom the POM that lists the module
-     * @param entry text of a {@code <module>} or {@code <subproject>} element
-     * @return the POM if the entry points to one of the project's POMs
-     */
-    Optional<Pom> moduleTarget(Pom pom, String entry) {
-      String target = ProjectPaths.resolve(pom.directory(), entry);
-      Optional<Pom> asFile = pom(target);
-      return asFile.isPresent()
-          ? asFile
-          : pom(target.isEmpty() ? ROOT_POM : target + "/" + ROOT_POM);
-    }
-
-    /**
-     * Returns the POMs a POM aggregates, including modules listed in profiles.
-     *
-     * @param pom an aggregator POM
-     * @return the POMs of its modules that exist in the project
-     */
-    List<Pom> modulesOf(Pom pom) {
-      return derive("modules:" + pom.path(), () -> resolveModules(pom));
-    }
-
-    private List<Pom> resolveModules(Pom pom) {
-      List<Pom> result = new ArrayList<>();
-      for (Element entry : pom.moduleEntries()) {
-        moduleTarget(pom, entry.text()).ifPresent(result::add);
-      }
-      return result;
-    }
-
-    /**
-     * Computes a fact about this snapshot once and remembers it.
-     *
-     * <p>The snapshot is immutable, so every derived fact is too; rules use this to avoid
-     * recomputing project-wide facts for every POM.
-     *
-     * @param key unique name of the fact
-     * @param computation computes the fact; must depend on this snapshot only
-     * @param <T> type of the fact
-     * @return the fact
-     */
-    @SuppressWarnings("unchecked")
-    <T> T derive(String key, java.util.function.Supplier<T> computation) {
-      if (!derived.containsKey(key)) {
-        derived.put(key, computation.get());
-      }
-      return (T) derived.get(key);
-    }
-
-    /**
-     * Returns the top-most aggregator a POM is built by.
-     *
-     * @param pom any POM of the project
-     * @return the reactor root; the POM itself if nothing aggregates it
-     */
-    Pom reactorRoot(Pom pom) {
-      Map<String, Pom> aggregators = derive("aggregators", this::aggregators);
-      Pom current = pom;
-      Set<String> seen = new HashSet<>();
-      while (seen.add(current.path()) && aggregators.containsKey(current.path())) {
-        current = aggregators.get(current.path());
-      }
-      return current;
-    }
-
-    private Map<String, Pom> aggregators() {
-      Map<String, Pom> result = new HashMap<>();
-      for (Pom aggregator : poms.values()) {
-        for (Pom module : modulesOf(aggregator)) {
-          if (module != aggregator) {
-            result.putIfAbsent(module.path(), aggregator);
-          }
-        }
-      }
-      return result;
-    }
-
-    // ---- parents ------------------------------------------------------------------------------
-
-    /**
-     * Resolves the parent of a POM the way Maven 4 does: first the file at {@code relativePath},
-     * then a project POM with the declared coordinates, then the local repository.
-     *
-     * @param pom any POM, including outside and repository POMs
-     * @return the resolved parent
-     */
-    ParentLink parentOf(Pom pom) {
-      String key = pom.origin() + ":" + pom.path();
-      ParentLink known = parents.get(key);
-      if (known != null) {
-        return known;
-      }
-      parents.put(key, ParentLink.UNRESOLVED);
-      ParentLink link = resolveParent(pom);
-      parents.put(key, link);
-      return link;
-    }
-
-    private ParentLink resolveParent(Pom pom) {
-      Optional<Element> parent = pom.parentElement();
-      if (parent.isEmpty()) {
-        return ParentLink.NONE;
-      }
-      Optional<String> groupId = parent.get().childText("groupId").filter(s -> !s.isEmpty());
-      Optional<String> artifactId = parent.get().childText("artifactId").filter(s -> !s.isEmpty());
-      Optional<String> version = parent.get().childText("version").filter(s -> !s.isEmpty());
-      Optional<String> relativePath = parent.get().childText("relativePath");
-      boolean lookOnDisk =
-          pom.origin() != Origin.REPOSITORY && !relativePath.map(String::isEmpty).orElse(false);
-      if (lookOnDisk) {
-        Optional<Pom> candidate =
-            pomAt(ProjectPaths.resolve(pom.directory(), relativePath.orElse("..")));
-        if (candidate.isPresent() && matches(candidate.get(), groupId, artifactId, version)) {
-          ParentKind kind =
-              candidate.get().origin() == Origin.PROJECT
-                  ? ParentKind.IN_PROJECT
-                  : ParentKind.OUTSIDE;
-          return new ParentLink(kind, candidate, true);
-        }
-      }
-      if (groupId.isEmpty() || artifactId.isEmpty()) {
-        return ParentLink.UNRESOLVED;
-      }
-      for (Pom candidate : poms.values()) {
-        if (candidate != pom && matches(candidate, groupId, artifactId, version)) {
-          return new ParentLink(ParentKind.IN_PROJECT, Optional.of(candidate), false);
-        }
-      }
-      Optional<Pom> fromRepository =
-          version
-              .filter(v -> !v.contains("${"))
-              .flatMap(v -> repositoryPom(groupId.get(), artifactId.get(), v));
-      return fromRepository
-          .map(p -> new ParentLink(ParentKind.REPOSITORY, Optional.of(p), false))
-          .orElse(ParentLink.UNRESOLVED);
-    }
-
-    /**
-     * Finds the POM a path refers to, where the path may name a POM file or its directory.
-     *
-     * @param path normalised path relative to the project directory, may leave the project
-     * @return the POM at that location, inside or outside the project
-     */
-    Optional<Pom> pomAt(String path) {
-      List<String> candidates =
-          path.endsWith(".xml")
-              ? List.of(path, path + "/" + ROOT_POM)
-              : List.of(path.isEmpty() ? ROOT_POM : path + "/" + ROOT_POM, path);
-      for (String candidate : candidates) {
-        Optional<Pom> inProject = pom(candidate);
-        if (inProject.isPresent()) {
-          return inProject;
-        }
-        if (ProjectPaths.isOutside(candidate)) {
-          Optional<Pom> outside =
-              externalPoms.computeIfAbsent("file:" + candidate, k -> readExternal(candidate));
-          if (outside.isPresent()) {
-            return outside;
-          }
-        }
-      }
-      return Optional.empty();
-    }
-
-    private Optional<Pom> readExternal(String path) {
-      return surroundings
-          .readFile(path)
-          .flatMap(text -> parseLeniently(path, text, Origin.OUTSIDE));
-    }
-
-    private Optional<Pom> repositoryPom(String groupId, String artifactId, String version) {
-      String label = groupId + ":" + artifactId + ":" + version;
-      return externalPoms.computeIfAbsent(
-          "repo:" + label,
-          k ->
-              surroundings
-                  .repositoryPom(groupId, artifactId, version)
-                  .flatMap(t -> parseLeniently(label, t, Origin.REPOSITORY)));
-    }
-
-    private static Optional<Pom> parseLeniently(String path, String text, Origin origin) {
-      try {
-        return Optional.of(Pom.parse(path, text, origin));
-      } catch (MigrationException e) {
-        return Optional.empty();
-      }
-    }
-
-    private boolean matches(
-        Pom candidate,
-        Optional<String> groupId,
-        Optional<String> artifactId,
-        Optional<String> version) {
-      boolean groupMatches = groupId.isEmpty() || groupId.equals(groupId(candidate));
-      boolean artifactMatches =
-          artifactId.isEmpty() || artifactId.get().equals(candidate.artifactId());
-      boolean versionMatches =
-          version.isEmpty() || version.get().contains("${") || version.equals(version(candidate));
-      return groupMatches && artifactMatches && versionMatches;
-    }
-
-    /**
-     * Returns the parent chain of a POM.
-     *
-     * @param pom any POM
-     * @return the resolvable ancestors, nearest first; may include outside and repository POMs
-     */
-    List<Pom> ancestors(Pom pom) {
-      return derive("ancestors:" + pom.origin() + ":" + pom.path(), () -> resolveAncestors(pom));
-    }
-
-    private List<Pom> resolveAncestors(Pom pom) {
-      List<Pom> result = new ArrayList<>();
-      Optional<Pom> current = parentOf(pom).pom();
-      while (current.isPresent() && result.size() < MAX_DEPTH && !result.contains(current.get())) {
-        result.add(current.get());
-        current = parentOf(current.get()).pom();
-      }
-      return result;
-    }
-
-    /**
-     * Tells whether the complete parent chain of a POM could be read.
-     *
-     * @param pom any POM
-     * @return false if the POM or one of its ancestors has a parent that could not be found
-     */
-    boolean ancestryKnown(Pom pom) {
-      List<Pom> chain = new ArrayList<>(List.of(pom));
-      chain.addAll(ancestors(pom));
-      return chain.stream().noneMatch(p -> parentOf(p).kind() == ParentKind.UNRESOLVED);
-    }
-
-    /**
-     * Returns the project POMs that directly inherit from a POM.
-     *
-     * @param pom a potential parent
-     * @return its children among the project's POMs
-     */
-    List<Pom> childrenOf(Pom pom) {
-      return poms.values().stream()
-          .filter(p -> parentOf(p).pom().filter(parent -> parent == pom).isPresent())
-          .toList();
-    }
-
-    /**
-     * Returns the project POMs that inherit from a POM directly or indirectly.
-     *
-     * @param pom a potential ancestor
-     * @return its descendants among the project's POMs
-     */
-    List<Pom> descendantsOf(Pom pom) {
-      return poms.values().stream().filter(p -> p != pom && ancestors(p).contains(pom)).toList();
-    }
-
-    // ---- coordinates and properties -----------------------------------------------------------
-
-    /**
-     * Returns the raw group id of a POM.
-     *
-     * @param pom any POM
-     * @return its own {@code <groupId>}, else the one it inherits; empty if unknown
-     */
-    Optional<String> groupId(Pom pom) {
-      return coordinate(pom, "groupId", 0);
-    }
-
-    /**
-     * Returns the raw version of a POM.
-     *
-     * @param pom any POM
-     * @return its own {@code <version>}, else the one it inherits, uninterpolated; empty if unknown
-     */
-    Optional<String> version(Pom pom) {
-      return coordinate(pom, "version", 0);
-    }
-
-    private Optional<String> coordinate(Pom pom, String name, int depth) {
-      Optional<String> own = pom.root().childText(name).filter(s -> !s.isEmpty());
-      if (own.isPresent() || depth > MAX_DEPTH) {
-        return own;
-      }
-      Optional<String> declared =
-          pom.parentElement().flatMap(p -> p.childText(name)).filter(s -> !s.isEmpty());
-      if (declared.isPresent()) {
-        return declared;
-      }
-      return parentOf(pom).pom().flatMap(parent -> coordinate(parent, name, depth + 1));
-    }
-
-    /**
-     * Returns the user properties the project sets for every build in {@code .mvn/maven.config}.
-     *
-     * @return property name to value for each {@code -Dname=value} line
-     */
-    Map<String, String> userProperties() {
-      return derive("userProperties", this::readUserProperties);
-    }
-
-    private Map<String, String> readUserProperties() {
-      Map<String, String> result = new LinkedHashMap<>();
-      List<String> lines =
-          file(".mvn/maven.config").map(f -> f.text().lines().toList()).orElse(List.of());
-      for (String line : lines) {
-        String trimmed = line.trim();
-        int equals = trimmed.indexOf('=');
-        if (trimmed.startsWith("-D") && equals > 2) {
-          result.put(trimmed.substring(2, equals), trimmed.substring(equals + 1));
-        }
-      }
-      return result;
-    }
-
-    /**
-     * Looks up the raw value of a property as seen by a POM.
-     *
-     * @param pom the POM in whose context the property is evaluated
-     * @param name property name without <code>${}</code>
-     * @return the uninterpolated value; empty if the property is unknown, or if a profile in the
-     *     POM's hierarchy also sets it (its value then depends on the active profiles)
-     */
-    Optional<String> property(Pom pom, String name) {
-      String userValue = userProperties().get(name);
-      if (userValue != null) {
-        return Optional.of(userValue);
-      }
-      List<Pom> chain = new ArrayList<>(List.of(pom));
-      chain.addAll(ancestors(pom));
-      if (chain.stream().anyMatch(p -> p.profileProperties().contains(name))) {
-        return Optional.empty();
-      }
-      for (Pom candidate : chain) {
-        String value = candidate.properties().get(name);
-        if (value != null) {
-          return Optional.of(value);
-        }
-      }
-      return builtInProperty(pom, name);
-    }
-
-    private Optional<String> builtInProperty(Pom pom, String name) {
-      return switch (name) {
-        case "project.version", "pom.version", "version" -> version(pom);
-        case "project.groupId", "pom.groupId", "groupId" -> groupId(pom);
-        case "project.artifactId", "pom.artifactId", "artifactId" -> Optional.of(pom.artifactId());
-        case "project.parent.version" -> parentOf(pom).pom().flatMap(this::version);
-        case "project.parent.groupId" -> parentOf(pom).pom().flatMap(this::groupId);
-        default -> Optional.empty();
-      };
-    }
-
-    /**
-     * Finds the project POM that defines a property a POM sees.
-     *
-     * @param pom the POM that uses the property
-     * @param name property name
-     * @return the nearest editable POM (the POM itself or an ancestor) that declares the property
-     */
-    Optional<Pom> propertyOwner(Pom pom, String name) {
-      List<Pom> chain = new ArrayList<>(List.of(pom));
-      chain.addAll(ancestors(pom));
-      for (Pom candidate : chain) {
-        if (candidate.properties().containsKey(name)) {
-          return candidate.origin() == Origin.PROJECT ? Optional.of(candidate) : Optional.empty();
-        }
-      }
-      return Optional.empty();
-    }
-
-    /**
-     * Replaces <code>${...}</code> expressions in a value.
-     *
-     * @param pom the POM in whose context the value is evaluated
-     * @param raw value as written in the POM
-     * @return the fully interpolated value; empty if any expression cannot be resolved offline
-     */
-    Optional<String> interpolate(Pom pom, String raw) {
-      String current = raw;
-      for (int round = 0; round < MAX_DEPTH && current.contains("${"); round++) {
-        Matcher matcher = EXPRESSION.matcher(current);
-        StringBuilder next = new StringBuilder();
-        while (matcher.find()) {
-          Optional<String> value = property(pom, matcher.group(1));
-          if (value.isEmpty()) {
+        /** Follows property indirections ({@code a=${b}}) at most ten levels deep (cycles stop). */
+        private static Optional<ValueSite> of(
+                PomIndex index, Pom pom, XmlElement element, int depth) {
+            String raw = element.text();
+            if (!raw.contains("${")) {
+                return Optional.of(new ValueSite(pom, element, Optional.empty()));
+            }
+            Optional<String> property = PropertyResolver.singleExpression(raw);
+            if (property.isEmpty() || depth >= 10) {
+                return Optional.empty();
+            }
+            List<Pom> chain = new ArrayList<>();
+            chain.add(pom);
+            chain.addAll(index.localAncestors(pom));
+            for (Pom candidate : chain) {
+                Optional<XmlElement> definition =
+                        candidate
+                                .project()
+                                .child("properties")
+                                .flatMap(p -> p.child(property.get()));
+                if (definition.isPresent()) {
+                    if (definition.get().text().contains("${")) {
+                        return of(index, candidate, definition.get(), depth + 1);
+                    }
+                    return Optional.of(new ValueSite(candidate, definition.get(), property));
+                }
+            }
             return Optional.empty();
-          }
-          matcher.appendReplacement(next, Matcher.quoteReplacement(value.get()));
         }
-        matcher.appendTail(next);
-        current = next.toString();
-      }
-      return current.contains("${") ? Optional.empty() : Optional.of(current);
-    }
 
-    /**
-     * Returns the interpolated version of a POM.
-     *
-     * @param pom any POM
-     * @return the version with expressions resolved; empty if unknown
-     */
-    Optional<String> resolvedVersion(Pom pom) {
-      return version(pom).flatMap(v -> interpolate(pom, v));
-    }
-
-    /**
-     * Finds the project POM that produces an artifact.
-     *
-     * @param groupId raw group id
-     * @param artifactId artifact id
-     * @return the POM with these coordinates
-     */
-    Optional<Pom> pomFor(String groupId, String artifactId) {
-      return poms.values().stream()
-          .filter(p ->
-              p.artifactId().equals(artifactId) && groupId(p).filter(groupId::equals).isPresent())
-          .findFirst();
-    }
-  }
-
-  // Section 5: Rule API and engine
-
-  /** Why a rule exists; shown in the change log and used to group the documentation. */
-  enum RuleKind {
-    /** Without this change the project fails or warns under the target Maven version. */
-    REQUIRED,
-    /** Replaces a Maven 3 construct with the Maven 4 feature that supersedes it. */
-    MODERNIZATION,
-    /** Removes something Maven 4 has made unnecessary. */
-    CLEANUP,
-    /** Only reports; the problem needs a human decision or lies outside the editable files. */
-    ADVISORY
-  }
-
-  /**
-   * The self-description every rule carries.
-   *
-   * @param id stable identifier used in the change log, in {@code --skip} and in REPORT.md
-   * @param kind why the rule exists
-   * @param enabledByDefault false for rules that only run with {@code --enable <id>}
-   * @param title one line describing what the rule does
-   * @param rationale why the change is needed and why it is safe
-   * @param sources where the rule comes from; see SOURCES.md for access dates
-   */
-  record RuleInfo(
-      String id,
-      RuleKind kind,
-      boolean enabledByDefault,
-      String title,
-      String rationale,
-      List<String> sources) {
-
-    /**
-     * Describes a rule that runs by default.
-     *
-     * @param id stable identifier
-     * @param kind why the rule exists
-     * @param title one line describing what the rule does
-     * @param rationale why the change is needed and why it is safe
-     * @param sources where the rule comes from
-     * @return the description
-     */
-    static RuleInfo of(
-        String id, RuleKind kind, String title, String rationale, String... sources) {
-      return new RuleInfo(id, kind, true, title, rationale, List.of(sources));
-    }
-
-    /**
-     * Returns a copy that only runs when explicitly enabled.
-     *
-     * @return the opt-in variant of this description
-     */
-    RuleInfo optIn() {
-      return new RuleInfo(id, kind, false, title, rationale, sources);
-    }
-  }
-
-  /**
-   * One occurrence a rule found.
-   *
-   * @param file project relative path of the affected file
-   * @param line 1-based line, 0 if the finding concerns the whole file
-   * @param message what was found and, for fixable findings, what the fix does
-   * @param fixable whether {@link Rule#apply} can fix it; otherwise it is a manual follow-up
-   * @param elements XML elements the fix needs, valid only for the snapshot they were found in
-   * @param data additional values the fix needs
-   */
-  record Finding(
-      String file,
-      int line,
-      String message,
-      boolean fixable,
-      List<Element> elements,
-      Map<String, String> data) {
-
-    /**
-     * Creates a finding the rule can fix.
-     *
-     * @param file the XML file the element belongs to
-     * @param element the element the fix starts from
-     * @param message what the fix does
-     * @return the finding
-     */
-    static Finding fix(XmlFile file, Element element, String message) {
-      return new Finding(
-          file.path(), file.line(element), message, true, List.of(element), Map.of());
-    }
-
-    /**
-     * Creates a finding that needs manual attention.
-     *
-     * @param file the XML file the element belongs to
-     * @param element the element concerned
-     * @param message what is wrong and what to do about it
-     * @return the finding
-     */
-    static Finding note(XmlFile file, Element element, String message) {
-      return new Finding(
-          file.path(), file.line(element), message, false, List.of(element), Map.of());
-    }
-
-    /**
-     * Creates a fixable finding for a file that is not XML.
-     *
-     * @param file project relative path
-     * @param line 1-based line, 0 for the whole file
-     * @param message what the fix does
-     * @return the finding
-     */
-    static Finding fixAt(String file, int line, String message) {
-      return new Finding(file, line, message, true, List.of(), Map.of());
-    }
-
-    /**
-     * Creates a manual follow-up for a file that is not XML or not editable.
-     *
-     * @param file project relative path
-     * @param line 1-based line, 0 for the whole file
-     * @param message what is wrong and what to do about it
-     * @return the finding
-     */
-    static Finding noteAt(String file, int line, String message) {
-      return new Finding(file, line, message, false, List.of(), Map.of());
-    }
-
-    /**
-     * Returns a copy with an additional value for the fix.
-     *
-     * @param key name of the value
-     * @param value the value
-     * @return the extended finding
-     */
-    Finding with(String key, String value) {
-      Map<String, String> extended = new LinkedHashMap<>(data);
-      extended.put(key, value);
-      return new Finding(
-          file, line, message, fixable, elements, Collections.unmodifiableMap(extended));
-    }
-
-    /**
-     * Returns the element the finding is about.
-     *
-     * @return the first element
-     * @throws IllegalStateException if the finding has no element
-     */
-    Element element() {
-      if (elements.isEmpty()) {
-        throw new IllegalStateException("Finding has no element: " + message);
-      }
-      return elements.get(0);
-    }
-
-    /**
-     * Returns a value stored with {@link #with}.
-     *
-     * @param key name of the value
-     * @return the value
-     * @throws IllegalStateException if the value is missing
-     */
-    String value(String key) {
-      String value = data.get(key);
-      if (value == null) {
-        throw new IllegalStateException("Finding has no value '" + key + "': " + message);
-      }
-      return value;
-    }
-  }
-
-  /**
-   * One migration step.
-   *
-   * <p>A rule is pure: it looks at an immutable {@link Project} and returns findings and changes.
-   * It must be idempotent: after its changes are applied, {@link #detect} must no longer report the
-   * fixed occurrences as fixable. The engine enforces this by re-running the rule.
-   */
-  interface Rule {
-    /**
-     * Describes the rule.
-     *
-     * @return id, kind, title, rationale and sources
-     */
-    RuleInfo info();
-
-    /**
-     * Finds everything in the project this rule is about.
-     *
-     * @param project the current snapshot
-     * @return fixable findings and manual follow-ups; empty if the rule does not apply
-     */
-    List<Finding> detect(Project project);
-
-    /**
-     * Computes the changes that fix one finding.
-     *
-     * @param project the snapshot the finding was detected in
-     * @param finding a fixable finding returned by {@link #detect} for this snapshot
-     * @return the changes; they must not conflict with each other
-     */
-    List<Change> apply(Project project, Finding finding);
-
-    /**
-     * Tells whether an effective POM difference found by {@code --verify} is an intended
-     * consequence of this rule.
-     *
-     * @param difference a difference between the effective POMs before and after
-     * @return true if this rule explains it
-     */
-    default boolean explains(Difference difference) {
-      return false;
-    }
-  }
-
-  /** Base class for the common case of a rule that inspects each POM on its own. */
-  abstract static class PomRule implements Rule {
-    @Override
-    public final List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      for (Pom pom : project.poms()) {
-        detect(project, pom, findings);
-      }
-      return findings;
-    }
-
-    /**
-     * Finds the occurrences in one POM.
-     *
-     * @param project the current snapshot, for questions that span POMs
-     * @param pom the POM to inspect
-     * @param findings receives the findings
-     */
-    abstract void detect(Project project, Pom pom, List<Finding> findings);
-
-    @Override
-    public final List<Change> apply(Project project, Finding finding) {
-      Pom pom =
-          project
-              .pom(finding.file())
-              .orElseThrow(() -> new IllegalStateException("No POM " + finding.file()));
-      return fix(project, pom, finding);
-    }
-
-    /**
-     * Computes the changes for one finding.
-     *
-     * @param project the snapshot the finding was detected in
-     * @param pom the POM named by the finding
-     * @param finding the finding to fix
-     * @return the changes
-     */
-    abstract List<Change> fix(Project project, Pom pom, Finding finding);
-  }
-
-  /**
-   * One line of the change log or of the follow-up list.
-   *
-   * @param ruleId id of the rule that produced the entry
-   * @param kind kind of that rule
-   * @param file project relative path
-   * @param line 1-based line in the file as it was when the rule ran, 0 if not applicable
-   * @param message what changed, or what has to be done manually
-   */
-  record LogEntry(String ruleId, RuleKind kind, String file, int line, String message) {}
-
-  /**
-   * Outcome of running the rules.
-   *
-   * @param before the project as loaded
-   * @param after the migrated project
-   * @param changes every applied change, in the order it was applied
-   * @param followUps problems that were detected but need manual work
-   * @param java the Java requirement of the migrated project
-   */
-  record MigrationResult(
-      Project before,
-      Project after,
-      List<LogEntry> changes,
-      List<LogEntry> followUps,
-      JavaRequirement java) {
-
-    /**
-     * Returns the files whose content differs between before and after, including new files.
-     *
-     * @return project relative paths, sorted
-     */
-    List<String> changedFiles() {
-      List<String> result = new ArrayList<>();
-      for (TextFile file : after.files().values()) {
-        Optional<TextFile> original = before.file(file.path());
-        if (original.isEmpty() || !original.get().text().equals(file.text())) {
-          result.add(file.path());
+        /** Describes the site for logs, e.g. "property maven.compiler.source". */
+        String describe() {
+            return property.map(p -> "property " + p).orElse("<" + element.name() + ">");
         }
-      }
-      return result;
     }
 
-    /**
-     * Returns the ids of the rules that changed something.
-     *
-     * @return rule ids
-     */
-    Set<String> appliedRules() {
-      return changes.stream()
-          .map(LogEntry::ruleId)
-          .collect(Collectors.toCollection(LinkedHashSet::new));
-    }
-  }
+    /** Helpers to find and create POM sections. */
+    static final class PomSections {
+        private static final List<String> AFTER_BUILD = List.of("reporting", "profiles");
 
-  /**
-   * The generic engine. It knows nothing about Maven: it runs each rule until the rule finds
-   * nothing more to fix, and repeats the whole rule list until a full pass changes nothing. The
-   * result is therefore a fixed point, which is what makes a second run of the script a no-op.
-   */
-  static final class Engine {
-    private static final int MAX_PASSES = 8;
-    private static final int MAX_ROUNDS = 10_000;
+        private PomSections() {}
 
-    private Engine() {}
-
-    /**
-     * Runs the rules on a project.
-     *
-     * @param before the project as loaded
-     * @param rules the rules, in execution order
-     * @return the migrated project with change log and follow-ups
-     * @throws IllegalStateException if a rule violates its contract (does not converge)
-     */
-    static MigrationResult run(Project before, List<Rule> rules) {
-      Project current = before;
-      List<LogEntry> changes = new ArrayList<>();
-      boolean stable = false;
-      for (int pass = 0; pass < MAX_PASSES && !stable; pass++) {
-        int logged = changes.size();
-        for (Rule rule : rules) {
-          current = applyRule(rule, current, changes);
+        /**
+         * Inserts children at the end of the container found by following {@code path} from {@code
+         * base}; missing containers are created (a new {@code <build>} is placed before {@code
+         * <reporting>}/{@code <profiles>}).
+         */
+        static void addChildren(
+                PomEditor editor, XmlElement base, List<String> path, List<XmlSnippet> children) {
+            Map<List<String>, List<XmlSnippet>> one = new LinkedHashMap<>();
+            one.put(path, children);
+            addChildren(editor, base, one);
         }
-        stable = changes.size() == logged;
-      }
-      if (!stable) {
-        throw new IllegalStateException(
-            "Rules keep changing the project after " + MAX_PASSES + " passes.");
-      }
-      return new MigrationResult(
-          before, current, changes, followUps(current, rules), JavaRequirement.of(current));
-    }
 
-    private static Project applyRule(Rule rule, Project project, List<LogEntry> log) {
-      Project current = project;
-      for (int round = 0; round < MAX_ROUNDS; round++) {
-        List<Finding> fixable = rule.detect(current).stream().filter(Finding::fixable).toList();
-        if (fixable.isEmpty()) {
-          return current;
-        }
-        List<Change> accepted = new ArrayList<>();
-        for (Finding finding : fixable) {
-          List<Change> changes = rule.apply(current, finding);
-          if (changes.isEmpty()) {
-            throw new IllegalStateException(
-                rule.info().id() + ": fixable finding without changes: " + finding.message());
-          }
-          if (changes.stream().noneMatch(c -> conflicts(c, accepted))) {
-            accepted.addAll(changes);
-            log.add(entry(rule, finding));
-          }
-        }
-        current = current.with(accepted);
-      }
-      throw new IllegalStateException(rule.info().id() + ": rule does not converge.");
-    }
-
-    private static boolean conflicts(Change change, List<Change> accepted) {
-      for (Change other : accepted) {
-        boolean bothEdits = change instanceof Edit && other instanceof Edit;
-        if (bothEdits
-            ? ((Edit) change).conflictsWith((Edit) other)
-            : change.file().equals(other.file())) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    private static List<LogEntry> followUps(Project project, List<Rule> rules) {
-      Set<LogEntry> result = new LinkedHashSet<>();
-      for (Rule rule : rules) {
-        for (Finding finding : rule.detect(project)) {
-          if (!finding.fixable()) {
-            result.add(entry(rule, finding));
-          }
-        }
-      }
-      return List.copyOf(result);
-    }
-
-    private static LogEntry entry(Rule rule, Finding finding) {
-      return new LogEntry(
-          rule.info().id(), rule.info().kind(), finding.file(), finding.line(), finding.message());
-    }
-  }
-
-  // Section 6: Shared Maven knowledge
-
-  /** Version comparison following Maven's rules closely enough for plugin and tool versions. */
-  static final class Versions {
-    private static final Pattern TOKEN = Pattern.compile("[0-9]+|[a-z]+");
-    private static final Map<String, Integer> QUALIFIER_RANK =
-        Map.ofEntries(
-            Map.entry("alpha", 1),
-            Map.entry("a", 1),
-            Map.entry("beta", 2),
-            Map.entry("b", 2),
-            Map.entry("milestone", 3),
-            Map.entry("m", 3),
-            Map.entry("rc", 4),
-            Map.entry("cr", 4),
-            Map.entry("snapshot", 5),
-            Map.entry("", 6),
-            Map.entry("ga", 6),
-            Map.entry("final", 6),
-            Map.entry("release", 6),
-            Map.entry("sp", 7));
-    private static final int UNKNOWN_QUALIFIER_RANK = 8;
-
-    private Versions() {}
-
-    /**
-     * Compares two versions.
-     *
-     * <p>Numbers compare numerically, qualifiers in Maven's order (alpha, beta, milestone, rc,
-     * snapshot, release, sp), a missing segment equals {@code 0} or the release qualifier.
-     *
-     * @param left a version
-     * @param right another version
-     * @return negative, zero or positive as {@code left} is older, equal or newer
-     */
-    static int compare(String left, String right) {
-      List<String> a = tokens(left);
-      List<String> b = tokens(right);
-      for (int i = 0; i < Math.max(a.size(), b.size()); i++) {
-        int result = compareTokens(i < a.size() ? a.get(i) : "", i < b.size() ? b.get(i) : "");
-        if (result != 0) {
-          return result;
-        }
-      }
-      return 0;
-    }
-
-    private static List<String> tokens(String version) {
-      List<String> result = new ArrayList<>();
-      Matcher matcher = TOKEN.matcher(version.toLowerCase(Locale.ROOT));
-      while (matcher.find()) {
-        result.add(matcher.group());
-      }
-      return result;
-    }
-
-    private static int compareTokens(String left, String right) {
-      boolean leftNumber = isNumber(left);
-      boolean rightNumber = isNumber(right);
-      if (leftNumber && rightNumber) {
-        return compareNumbers(left, right);
-      }
-      if (leftNumber) {
-        return right.isEmpty() ? compareNumbers(left, "0") : 1;
-      }
-      if (rightNumber) {
-        return left.isEmpty() ? compareNumbers("0", right) : -1;
-      }
-      int leftRank = QUALIFIER_RANK.getOrDefault(left, UNKNOWN_QUALIFIER_RANK);
-      int rightRank = QUALIFIER_RANK.getOrDefault(right, UNKNOWN_QUALIFIER_RANK);
-      if (leftRank != rightRank) {
-        return Integer.compare(leftRank, rightRank);
-      }
-      return leftRank == UNKNOWN_QUALIFIER_RANK ? left.compareTo(right) : 0;
-    }
-
-    private static boolean isNumber(String token) {
-      return !token.isEmpty() && Character.isDigit(token.charAt(0));
-    }
-
-    private static int compareNumbers(String left, String right) {
-      String a = left.replaceFirst("^0+(?=.)", "");
-      String b = right.replaceFirst("^0+(?=.)", "");
-      return a.length() != b.length() ? Integer.compare(a.length(), b.length()) : a.compareTo(b);
-    }
-
-    /**
-     * Converts a Java version in any common spelling to its feature number.
-     *
-     * @param version for example {@code 1.8}, {@code 8}, {@code 11.0.2} or {@code 17}
-     * @return the feature version (8, 11, 17, ...), empty if the text is not a Java version
-     */
-    static OptionalInt javaFeature(String version) {
-      Matcher matcher = Pattern.compile("^(?:1\\.)?([0-9]+)").matcher(version.trim());
-      if (!matcher.find()) {
-        return OptionalInt.empty();
-      }
-      return OptionalInt.of(Integer.parseInt(matcher.group(1)));
-    }
-  }
-
-  /**
-   * Maven version requirement such as {@code 3.6.3}, {@code [3.6,4)} or {@code [1.8,)}, as used by
-   * the Enforcer rules.
-   *
-   * @param intervals the alternatives; a plain version {@code X} is the interval {@code [X,)}
-   * @param plain whether the requirement was written as a plain version
-   */
-  record VersionRequirement(List<Interval> intervals, boolean plain) {
-
-    /**
-     * One interval of a requirement.
-     *
-     * @param lower lower bound, empty if unbounded
-     * @param lowerInclusive whether the lower bound itself is allowed
-     * @param upper upper bound, empty if unbounded
-     * @param upperInclusive whether the upper bound itself is allowed
-     */
-    record Interval(
-        Optional<String> lower,
-        boolean lowerInclusive,
-        Optional<String> upper,
-        boolean upperInclusive) {}
-
-    private static final Pattern INTERVAL =
-        Pattern.compile("([\\[(])\\s*([^,\\[\\]()]*?)\\s*(?:,\\s*([^,\\[\\]()]*?)\\s*)?([\\])])");
-
-    /**
-     * Parses a requirement.
-     *
-     * @param spec the text as written in the POM
-     * @return the requirement, empty if the text is neither a version nor a list of intervals
-     */
-    static Optional<VersionRequirement> parse(String spec) {
-      String trimmed = spec.trim();
-      if (trimmed.isEmpty() || trimmed.contains("${")) {
-        return Optional.empty();
-      }
-      if (!trimmed.startsWith("[") && !trimmed.startsWith("(")) {
-        Interval open = new Interval(Optional.of(trimmed), true, Optional.empty(), false);
-        return Optional.of(new VersionRequirement(List.of(open), true));
-      }
-      List<Interval> intervals = new ArrayList<>();
-      Matcher matcher = INTERVAL.matcher(trimmed);
-      int consumed = 0;
-      while (matcher.find()) {
-        if (!trimmed.substring(consumed, matcher.start()).replace(",", "").isBlank()) {
-          return Optional.empty();
-        }
-        consumed = matcher.end();
-        boolean single = matcher.group(3) == null;
-        Optional<String> lower = Optional.of(matcher.group(2)).filter(s -> !s.isEmpty());
-        Optional<String> upper =
-            single ? lower : Optional.of(matcher.group(3)).filter(s -> !s.isEmpty());
-        intervals.add(
-            new Interval(lower, matcher.group(1).equals("["), upper, matcher.group(4).equals("]")));
-      }
-      boolean complete = !intervals.isEmpty() && trimmed.substring(consumed).isBlank();
-      return complete ? Optional.of(new VersionRequirement(intervals, false)) : Optional.empty();
-    }
-
-    /**
-     * Tells whether a version satisfies the requirement.
-     *
-     * @param version the version to test
-     * @param normalize maps a bound to a comparable form (identity, or Java feature version)
-     * @return true if one of the intervals contains the version
-     */
-    boolean allows(String version, Function<String, String> normalize) {
-      for (Interval interval : intervals) {
-        int low =
-            interval.lower().map(b -> Versions.compare(version, normalize.apply(b))).orElse(1);
-        int high =
-            interval.upper().map(b -> Versions.compare(normalize.apply(b), version)).orElse(1);
-        boolean aboveLower = low > 0 || (low == 0 && interval.lowerInclusive());
-        boolean belowUpper = high > 0 || (high == 0 && interval.upperInclusive());
-        if (aboveLower && belowUpper) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    /**
-     * Raises the lower bound of the requirement so that nothing below {@code minimum} is allowed.
-     *
-     * @param minimum the new lower bound
-     * @param normalize maps a bound to a comparable form (identity, or Java feature version)
-     * @return the new requirement text in the style of the original, empty if the requirement
-     *     already excludes everything below {@code minimum}
-     */
-    Optional<String> raisedTo(String minimum, Function<String, String> normalize) {
-      boolean alreadyStrict =
-          intervals.stream()
-              .allMatch(i ->
-                  i.lower().isPresent()
-                      && Versions.compare(normalize.apply(i.lower().get()), minimum) >= 0);
-      if (alreadyStrict) {
-        return Optional.empty();
-      }
-      if (plain) {
-        return Optional.of(minimum);
-      }
-      Interval last = intervals.get(intervals.size() - 1);
-      String release = minimum.replaceFirst("-.*$", "");
-      boolean keepUpper =
-          intervals.size() == 1
-              && last.upper().isPresent()
-              && Versions.compare(normalize.apply(last.upper().get()), release) > 0;
-      String upper = keepUpper ? last.upper().get() + (last.upperInclusive() ? "]" : ")") : ")";
-      return Optional.of("[" + minimum + "," + upper);
-    }
-  }
-
-  /** When a {@link PluginFix} applies. */
-  enum FixTrigger {
-    /** Every version below the minimum fails or misbehaves with the target Maven version. */
-    BELOW_MINIMUM,
-    /** Only {@code 4.0.0-alpha/beta} pre-releases are affected; older stable versions work. */
-    PRE_RELEASE_ONLY,
-    /** Versions below the minimum fail only when the Error Prone compiler plug-in is used. */
-    ERROR_PRONE_ONLY
-  }
-
-  /**
-   * A plugin (or plugin dependency) version that is necessary for the target Maven version.
-   *
-   * @param groupId plugin group id
-   * @param artifactId plugin artifact id
-   * @param minimum lowest stable version that works
-   * @param preRelease lowest {@code 4.0.0-*} pre-release that works, empty if none does; projects
-   *     on a pre-release stay on that line, others are moved to {@code minimum}
-   * @param trigger when the fix applies
-   * @param requiredJava Java version the {@code minimum} version needs, read from its descriptor
-   * @param reason why older versions do not work
-   */
-  record PluginFix(
-      String groupId,
-      String artifactId,
-      String minimum,
-      Optional<String> preRelease,
-      FixTrigger trigger,
-      int requiredJava,
-      String reason) {
-
-    /**
-     * Returns the plugin key.
-     *
-     * @return {@code groupId:artifactId}
-     */
-    String key() {
-      return groupId + ":" + artifactId;
-    }
-
-    /**
-     * Decides which version a declaration has to move to.
-     *
-     * @param current the interpolated version currently used
-     * @param usesErrorProne whether the declaration configures the Error Prone compiler plug-in
-     * @return the version to use instead, empty if {@code current} is fine
-     */
-    Optional<String> replacementFor(String current, boolean usesErrorProne) {
-      boolean mavenFourPreRelease =
-          groupId.equals(DEFAULT_PLUGIN_GROUP) && current.startsWith("4.0.0-");
-      if (mavenFourPreRelease) {
-        if (preRelease.isEmpty()) {
-          return Optional.of(minimum);
-        }
-        return Versions.compare(current, preRelease.get()) < 0 ? preRelease : Optional.empty();
-      }
-      boolean applies =
-          trigger == FixTrigger.BELOW_MINIMUM
-              || (trigger == FixTrigger.ERROR_PRONE_ONLY && usesErrorProne);
-      return applies && Versions.compare(current, minimum) < 0
-          ? Optional.of(minimum)
-          : Optional.empty();
-    }
-  }
-
-  /**
-   * The plugin compatibility table.
-   *
-   * <p>Source of every entry: {@code PluginUpgradeStrategy.PLUGIN_UPGRADES} in the Maven 4.0.0-rc-7
-   * upgrade tool (mvnup), which lists the lowest versions the Maven team found to work. The trigger
-   * column narrows mvnup's table where its own reason text or an experiment with Maven 4.0.0-rc-7
-   * shows that older stable versions still work (see REPORT.md, "Plugin version choices"). The Java
-   * column was read from each artifact's plugin descriptor on Maven Central.
-   */
-  static final class PluginFixes {
-    private static final String GENERIC =
-        "older versions use Maven 3 internals that Maven 4 changed";
-    private static final String PRE_RELEASE =
-        "4.0.0 pre-releases were built against a Maven 4 API that changed before rc-7";
-
-    /** Fixes for plugins. */
-    static final List<PluginFix> PLUGINS =
-        List.of(
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-compiler-plugin",
-                "3.11.0",
-                "4.0.0-beta-4",
-                FixTrigger.ERROR_PRONE_ONLY,
-                8,
-                "versions before 3.11.0 cannot load the Error Prone plug-in under Maven 4 class"
-                    + " loading"),
-            fix(
-                "org.codehaus.mojo",
-                "exec-maven-plugin",
-                "3.5.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-enforcer-plugin",
-                "3.5.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                "org.codehaus.mojo",
-                "flatten-maven-plugin",
-                "1.2.7",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-shade-plugin",
-                "3.5.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-remote-resources-plugin",
-                "3.0.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-surefire-plugin",
-                "3.5.2",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-failsafe-plugin",
-                "3.5.2",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-surefire-report-plugin",
-                "3.5.2",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC),
-            fix(
-                "net.alchim31.maven",
-                "scala-maven-plugin",
-                "4.9.5",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "versions before 4.9.5 modify lists that the Maven 4 API returns as immutable"),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-resources-plugin",
-                "3.3.1",
-                "",
-                FixTrigger.PRE_RELEASE_ONLY,
-                8,
-                PRE_RELEASE),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-jar-plugin",
-                "3.4.1",
-                "4.0.0-beta-1",
-                FixTrigger.PRE_RELEASE_ONLY,
-                8,
-                PRE_RELEASE),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-install-plugin",
-                "3.1.4",
-                "4.0.0-beta-2",
-                FixTrigger.PRE_RELEASE_ONLY,
-                8,
-                PRE_RELEASE),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-deploy-plugin",
-                "3.1.4",
-                "4.0.0-beta-2",
-                FixTrigger.PRE_RELEASE_ONLY,
-                8,
-                PRE_RELEASE),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-clean-plugin",
-                "3.5.0",
-                "4.0.0-beta-2",
-                FixTrigger.PRE_RELEASE_ONLY,
-                8,
-                PRE_RELEASE),
-            fix(
-                "org.codehaus.mojo",
-                "jaxb2-maven-plugin",
-                "3.2.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                11,
-                "versions before 3.2.0 depend on jaxb-parent 3.0.0, whose POM is invalid XML that"
-                    + " Maven 4 rejects"),
-            fix(
-                "io.quarkus",
-                "quarkus-maven-plugin",
-                "3.26.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                17,
-                "older versions use resolver (Aether) APIs that changed in Maven 4"),
-            fix(
-                "io.quarkus.platform",
-                "quarkus-maven-plugin",
-                "3.26.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                17,
-                "older versions use resolver (Aether) APIs that changed in Maven 4"),
-            fix(
-                "org.codehaus.gmavenplus",
-                "gmavenplus-plugin",
-                "4.2.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "versions before 4.2.0 modify lists that the Maven 4 API returns as immutable"),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-war-plugin",
-                "3.4.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "older versions reflect on java.util.Properties through XStream, which JDK 17"
-                    + " forbids"),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-ear-plugin",
-                "3.4.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "older versions use plexus-archiver reflection that JDK 17 forbids"),
-            fix(
-                "org.apache.felix",
-                "maven-bundle-plugin",
-                "5.1.1",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "older versions bundle bndlib before 5.1.0, which fails on JDK 17 (FELIX-6259)"),
-            fix(
-                "biz.aQute.bnd",
-                "bnd-maven-plugin",
-                "5.1.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "versions before 5.1.0 fail on JDK 17 (FELIX-6259)"),
-            fix(
-                DEFAULT_PLUGIN_GROUP,
-                "maven-checkstyle-plugin",
-                "3.6.0",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                GENERIC));
-
-    /** Fixes for artifacts used as plugin dependencies. */
-    static final List<PluginFix> PLUGIN_DEPENDENCIES =
-        List.of(
-            fix(
-                "org.codehaus.mojo",
-                "extra-enforcer-rules",
-                "1.4",
-                "",
-                FixTrigger.BELOW_MINIMUM,
-                8,
-                "versions before 1.4 use a DependencyGraphBuilder API that Maven 4 removed"));
-
-    private PluginFixes() {}
-
-    private static PluginFix fix(
-        String groupId,
-        String artifactId,
-        String minimum,
-        String preRelease,
-        FixTrigger trigger,
-        int java,
-        String reason) {
-      Optional<String> pre = Optional.of(preRelease).filter(s -> !s.isEmpty());
-      return new PluginFix(groupId, artifactId, minimum, pre, trigger, java, reason);
-    }
-
-    /**
-     * Looks up the fix for a plugin.
-     *
-     * @param key {@code groupId:artifactId}
-     * @return the fix if the plugin is in the table
-     */
-    static Optional<PluginFix> forPlugin(String key) {
-      return PLUGINS.stream().filter(f -> f.key().equals(key)).findFirst();
-    }
-
-    /**
-     * Looks up the fix for a plugin dependency.
-     *
-     * @param key {@code groupId:artifactId}
-     * @return the fix if the artifact is in the table
-     */
-    static Optional<PluginFix> forDependency(String key) {
-      return PLUGIN_DEPENDENCIES.stream().filter(f -> f.key().equals(key)).findFirst();
-    }
-  }
-
-  /** Helpers for questions about the plugins a POM uses. */
-  static final class Plugins {
-    private Plugins() {}
-
-    /**
-     * Determines the version of a plugin a POM ends up with, as far as it can be known offline.
-     *
-     * <p>Order: the POM's own {@code build/plugins}, then {@code pluginManagement} and {@code
-     * build/plugins} of the POM and its ancestors (nearest first), then Maven's default binding.
-     * Profile declarations are ignored because they are not always active.
-     *
-     * @param project the project
-     * @param pom the POM that uses the plugin
-     * @param key {@code groupId:artifactId}
-     * @return the interpolated version; empty if it is not declared anywhere readable
-     */
-    static Optional<String> effectiveVersion(Project project, Pom pom, String key) {
-      List<Pom> chain = new ArrayList<>(List.of(pom));
-      chain.addAll(project.ancestors(pom));
-      for (PluginSection section : List.of(PluginSection.BUILD, PluginSection.MANAGEMENT)) {
-        for (Pom candidate : section == PluginSection.BUILD ? List.of(pom) : chain) {
-          Optional<String> version =
-              declaredVersion(candidate, key, section).flatMap(v -> project.interpolate(pom, v));
-          if (version.isPresent()) {
-            return version;
-          }
-        }
-      }
-      for (Pom candidate : chain) {
-        Optional<String> version =
-            declaredVersion(candidate, key, PluginSection.BUILD)
-                .flatMap(v -> project.interpolate(pom, v));
-        if (version.isPresent()) {
-          return version;
-        }
-      }
-      return defaultVersion(key);
-    }
-
-    /**
-     * Returns the version a POM declares for a plugin outside of profiles.
-     *
-     * @param pom the POM to look in
-     * @param key {@code groupId:artifactId}
-     * @param section the section to look in
-     * @return the raw version text
-     */
-    static Optional<String> declaredVersion(Pom pom, String key, PluginSection section) {
-      return pom.plugins().stream()
-          .filter(d -> d.key().equals(key) && d.section() == section && !d.inProfile())
-          .map(d -> d.version().map(Element::text).orElse(""))
-          .filter(v -> !v.isEmpty())
-          .findFirst();
-    }
-
-    /**
-     * Returns the version Maven binds by default.
-     *
-     * @param key {@code groupId:artifactId}
-     * @return the default version for lifecycle plugins, empty for all other plugins
-     */
-    static Optional<String> defaultVersion(String key) {
-      String prefix = DEFAULT_PLUGIN_GROUP + ":";
-      return key.startsWith(prefix)
-          ? Optional.ofNullable(MAVEN_DEFAULT_PLUGIN_VERSIONS.get(key.substring(prefix.length())))
-          : Optional.empty();
-    }
-
-    /**
-     * Returns the plugins Maven binds to the lifecycle of a packaging without any declaration.
-     *
-     * @param packaging the packaging of a POM
-     * @return plugin keys
-     */
-    static Set<String> lifecyclePlugins(String packaging) {
-      Set<String> names =
-          new LinkedHashSet<>(
-              List.of("maven-clean-plugin", "maven-install-plugin", "maven-deploy-plugin"));
-      if (!packaging.equals("pom") && !packaging.equals("bom")) {
-        names.addAll(
-            List.of("maven-resources-plugin", "maven-compiler-plugin", "maven-surefire-plugin"));
-        names.add(
-            switch (packaging) {
-              case "war" -> "maven-war-plugin";
-              case "ear" -> "maven-ear-plugin";
-              case "ejb" -> "maven-ejb-plugin";
-              case "rar" -> "maven-rar-plugin";
-              default -> "maven-jar-plugin";
-            });
-      }
-      return names.stream()
-          .map(n -> DEFAULT_PLUGIN_GROUP + ":" + n)
-          .collect(Collectors.toCollection(LinkedHashSet::new));
-    }
-  }
-
-  /**
-   * One reason for the minimum build JDK.
-   *
-   * @param java the Java version required
-   * @param subject what requires it, for example a plugin with its version
-   * @param evidence how the requirement was determined
-   */
-  record JavaContribution(int java, String subject, String evidence) {}
-
-  /**
-   * The minimum JDK needed to run the build of the migrated project.
-   *
-   * @param minimum the highest requirement of Maven itself and of every plugin and extension
-   *     version whose requirement could be determined
-   * @param contributions the requirements above Java 8, highest first
-   * @param unknown plugins and extensions whose requirement could not be determined offline
-   */
-  record JavaRequirement(int minimum, List<JavaContribution> contributions, List<String> unknown) {
-
-    /**
-     * Determines the requirement of a project.
-     *
-     * <p>Sources, in this order: the verified Java column of {@link PluginFixes} for versions this
-     * script selects, then the plugin descriptor ({@code requiredJavaVersion}) or class file
-     * version of the artifact in the local repository.
-     *
-     * @param project the (migrated) project
-     * @return the requirement
-     */
-    static JavaRequirement of(Project project) {
-      return project.derive("javaRequirement", () -> compute(project));
-    }
-
-    private static JavaRequirement compute(Project project) {
-      List<JavaContribution> contributions = new ArrayList<>();
-      contributions.add(
-          new JavaContribution(
-              MAVEN_MIN_JAVA, "Apache Maven " + TARGET_MAVEN_VERSION, "Maven release history"));
-      Set<String> unknown = new TreeSet<>();
-      for (String gav : usedArtifacts(project)) {
-        String[] parts = gav.split(":");
-        OptionalInt java = knownJava(project, parts[0], parts[1], parts[2]);
-        if (java.isEmpty()) {
-          unknown.add(gav);
-        } else if (java.getAsInt() > 8) {
-          contributions.add(
-              new JavaContribution(java.getAsInt(), gav, "plugin descriptor / class file version"));
-        }
-      }
-      contributions.sort(
-          Comparator.comparingInt(JavaContribution::java)
-              .reversed()
-              .thenComparing(JavaContribution::subject));
-      int minimum =
-          contributions.stream().mapToInt(JavaContribution::java).max().orElse(MAVEN_MIN_JAVA);
-      return new JavaRequirement(minimum, List.copyOf(contributions), List.copyOf(unknown));
-    }
-
-    private static OptionalInt knownJava(
-        Project project, String groupId, String artifactId, String version) {
-      Optional<PluginFix> fix =
-          PluginFixes.forPlugin(groupId + ":" + artifactId)
-              .filter(f -> f.minimum().equals(version));
-      if (fix.isPresent()) {
-        return OptionalInt.of(fix.get().requiredJava());
-      }
-      return project.surroundings().requiredJava(groupId, artifactId, version);
-    }
-
-    private static Set<String> usedArtifacts(Project project) {
-      Set<String> result = new TreeSet<>();
-      for (Pom pom : project.poms()) {
-        for (PluginDeclaration plugin : pom.plugins()) {
-          Optional<String> version =
-              plugin
-                  .version()
-                  .map(Element::text)
-                  .filter(v -> !v.isEmpty())
-                  .flatMap(v -> project.interpolate(pom, v));
-          if (version.isEmpty()) {
-            version = Plugins.effectiveVersion(project, pom, plugin.key());
-          }
-          version.ifPresent(v -> result.add(plugin.key() + ":" + v));
-        }
-        for (Element base : pom.modelBases()) {
-          base.find("build", "extensions")
-              .ifPresent(e -> addExtensions(result, e.elements("extension")));
-        }
-      }
-      project
-          .xml(".mvn/extensions.xml")
-          .ifPresent(x -> addExtensions(result, x.root().elements("extension")));
-      return result;
-    }
-
-    private static void addExtensions(Set<String> target, List<Element> extensions) {
-      for (Element extension : extensions) {
-        String version = extension.childText("version").orElse("");
-        if (!version.isEmpty() && !version.contains("${")) {
-          target.add(
-              extension.childText("groupId").orElse("")
-                  + ":"
-                  + extension.childText("artifactId").orElse("")
-                  + ":"
-                  + version);
-        }
-      }
-    }
-
-    /**
-     * Returns the lowest {@code --release} / {@code -source} level that a JDK can still compile.
-     *
-     * <p>Source: JEP 182 and the javac release notes: JDK 9 dropped 5, JDK 12 dropped 6, JDK 20
-     * dropped 7.
-     *
-     * @param jdk JDK feature version
-     * @return the lowest supported level
-     */
-    static int lowestCompilerLevel(int jdk) {
-      if (jdk >= 20) {
-        return 8;
-      }
-      if (jdk >= 12) {
-        return 7;
-      }
-      return jdk >= 9 ? 6 : 1;
-    }
-  }
-
-  // Section 7: RULES
-  //
-  // One class per migration step. Each class is self-contained: its RuleInfo says what it does,
-  // why that is safe and where the knowledge comes from; detect() finds occurrences; apply() or
-  // fix() turns one occurrence into edits. To add a rule, copy a small one (CombineAttributesRule
-  // is a good template) and register it in RuleRegistry.all().
-
-  /** Small helpers shared by several rules; all pure. */
-  static final class Poms {
-    /** Elements after which a new {@code <build>} element is conventionally placed. */
-    static final Set<String> BEFORE_BUILD =
-        Set.of(
-            "modelVersion",
-            "parent",
-            "groupId",
-            "artifactId",
-            "version",
-            "packaging",
-            "name",
-            "description",
-            "url",
-            "inceptionYear",
-            "organization",
-            "licenses",
-            "developers",
-            "contributors",
-            "mailingLists",
-            "prerequisites",
-            "modules",
-            "subprojects",
-            "scm",
-            "issueManagement",
-            "ciManagement",
-            "distributionManagement",
-            "properties",
-            "dependencyManagement",
-            "dependencies",
-            "repositories",
-            "pluginRepositories");
-
-    private static final Pattern SINGLE_PROPERTY = Pattern.compile("^\\$\\{([^${}]+)}$");
-
-    private Poms() {}
-
-    /**
-     * The place where a value is really defined: the element itself, or the property it refers to.
-     *
-     * @param pom the POM that contains {@code element}
-     * @param element the element to edit to change the value
-     * @param value the literal value currently in effect
-     */
-    record ValueSite(Pom pom, Element element, String value) {}
-
-    /**
-     * Follows a value that is a single property reference to the property's definition.
-     *
-     * @param project the project
-     * @param pom the POM that contains the element
-     * @param element an element whose text is a literal or <code>${property}</code>
-     * @return the element to edit and the literal value; empty if the value cannot be determined or
-     *     is defined outside the editable POMs
-     */
-    static Optional<ValueSite> valueSite(Project project, Pom pom, Element element) {
-      String raw = element.text();
-      Matcher matcher = SINGLE_PROPERTY.matcher(raw);
-      if (matcher.matches()) {
-        String name = matcher.group(1);
-        Optional<Pom> owner = project.propertyOwner(pom, name);
-        Optional<Element> definition = owner.flatMap(o -> o.root().find("properties", name));
-        boolean literal =
-            definition.map(d -> !d.text().contains("${") && !d.text().isEmpty()).orElse(false);
-        boolean profileDependent = pom.profileProperties().contains(name);
-        if (literal && !profileDependent) {
-          return Optional.of(new ValueSite(owner.get(), definition.get(), definition.get().text()));
-        }
-      }
-      return project
-          .interpolate(pom, raw)
-          .filter(v -> !v.isEmpty())
-          .map(v -> new ValueSite(pom, element, v));
-    }
-
-    /**
-     * Returns the {@code <configuration>} elements of a plugin: its own and those of its
-     * executions.
-     *
-     * @param plugin a {@code <plugin>} element
-     * @return the configuration elements
-     */
-    static List<Element> configurations(Element plugin) {
-      List<Element> result = new ArrayList<>();
-      plugin.child("configuration").ifPresent(result::add);
-      for (Element execution :
-          plugin.child("executions").map(e -> e.elements("execution")).orElse(List.of())) {
-        execution.child("configuration").ifPresent(result::add);
-      }
-      return result;
-    }
-
-    /**
-     * Returns the declarations of one plugin in a POM.
-     *
-     * @param pom the POM to search
-     * @param key {@code groupId:artifactId}
-     * @return all declarations, in every section and profile
-     */
-    static List<PluginDeclaration> declarations(Pom pom, String key) {
-      return pom.plugins().stream().filter(d -> d.key().equals(key)).toList();
-    }
-
-    /**
-     * Returns every repository definition of a POM.
-     *
-     * @param pom the POM to search
-     * @return {@code repository}, {@code pluginRepository} and distribution repository elements
-     */
-    static List<Element> repositories(Pom pom) {
-      List<Element> result = new ArrayList<>();
-      for (Element base : pom.modelBases()) {
-        base.child("repositories").ifPresent(r -> result.addAll(r.elements("repository")));
-        base.child("pluginRepositories")
-            .ifPresent(r -> result.addAll(r.elements("pluginRepository")));
-        base.find("distributionManagement", "repository").ifPresent(result::add);
-        base.find("distributionManagement", "snapshotRepository").ifPresent(result::add);
-      }
-      return result;
-    }
-
-    /**
-     * Adds a fragment below a path of elements, creating the missing elements of the path.
-     *
-     * @param file the file to edit
-     * @param base the element the path starts from
-     * @param path names of nested container elements, outermost first
-     * @param snippet the fragment to add inside the innermost container
-     * @return the edit
-     */
-    static Edit appendAt(XmlFile file, Element base, List<String> path, Snippet snippet) {
-      Element current = base;
-      for (int i = 0; i < path.size(); i++) {
-        Optional<Element> next = current.child(path.get(i));
-        if (next.isEmpty()) {
-          Snippet wrapped = snippet;
-          for (int j = path.size() - 1; j >= i; j--) {
-            wrapped = Snippet.node(path.get(j), wrapped);
-          }
-          return insertContainer(file, current, path.get(i), wrapped);
-        }
-        current = next.get();
-      }
-      return file.appendChild(current, snippet);
-    }
-
-    private static Edit insertContainer(
-        XmlFile file, Element parent, String name, Snippet wrapped) {
-      if (name.equals("build")) {
-        return file.insertChildAfter(parent, BEFORE_BUILD, wrapped);
-      }
-      Optional<Element> plugins = parent.child("plugins");
-      if (name.equals("pluginManagement") && plugins.isPresent()) {
-        return file.insertBefore(plugins.get(), wrapped);
-      }
-      return file.appendChild(parent, wrapped);
-    }
-
-    /**
-     * Removes an element and every enclosing container that would be left empty.
-     *
-     * @param file the file to edit
-     * @param element the element to remove
-     * @param containers names of parents that may be removed when they become empty
-     * @return the edit
-     */
-    static Edit removeWithEmptyContainers(XmlFile file, Element element, Set<String> containers) {
-      Element target = element;
-      while (true) {
-        Element current = target;
-        Optional<Element> parent = current.parent();
-        boolean onlyChild =
-            parent.isPresent()
-                && containers.contains(parent.get().name())
-                && parent.get().children().stream().allMatch(n -> isSameOrBlank(n, current));
-        if (!onlyChild) {
-          return file.remove(target);
-        }
-        target = parent.get();
-      }
-    }
-
-    private static boolean isSameOrBlank(Node node, Element target) {
-      return node == target || (node instanceof Text text && text.value().isBlank());
-    }
-
-    /**
-     * Creates a fixable finding that replaces a range of characters.
-     *
-     * @param file project relative path
-     * @param line 1-based line of the range
-     * @param message what the fix does
-     * @param start first replaced offset
-     * @param end offset after the last replaced character
-     * @param replacement the new text
-     * @return the finding; turn it into a change with {@link #textEdit}
-     */
-    static Finding textFinding(
-        String file, int line, String message, int start, int end, String replacement) {
-      return Finding.fixAt(file, line, message)
-          .with("start", Integer.toString(start))
-          .with("end", Integer.toString(end))
-          .with("replacement", replacement);
-    }
-
-    /**
-     * Converts a finding created by {@link #textFinding} into its edit.
-     *
-     * @param finding the finding
-     * @return the edit
-     */
-    static List<Change> textEdit(Finding finding) {
-      int start = Integer.parseInt(finding.value("start"));
-      int end = Integer.parseInt(finding.value("end"));
-      return List.of(new Edit(finding.file(), start, end, finding.value("replacement")));
-    }
-
-    /**
-     * Counts the lines before an offset.
-     *
-     * @param text a text
-     * @param offset an offset into the text
-     * @return the 1-based line number of the offset
-     */
-    static int lineAt(String text, int offset) {
-      return (int) text.substring(0, offset).chars().filter(c -> c == '\n').count() + 1;
-    }
-  }
-
-  /**
-   * Rewrites expressions that Maven 4 no longer interpolates or has deprecated.
-   *
-   * <p>Verified with Maven 4.0.0-rc-7: <code>${pom.version}</code> stays uninterpolated in the
-   * effective POM, whereas Maven 3.9 resolves it with a deprecation warning.
-   */
-  static final class DeprecatedExpressionsRule extends PomRule {
-    private static final Pattern DEPRECATED =
-        Pattern.compile("\\$\\{(pom\\.[^${}]+|version|groupId|artifactId)}");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "deprecated-expressions",
-          RuleKind.REQUIRED,
-          "Replace ${pom.*}, ${version}, ${groupId} and ${artifactId} with ${project.*}",
-          "Maven 4 removed the ${pom.*} aliases (the text is left uninterpolated) and deprecates"
-              + " the bare forms. ${project.*} has the same value in Maven 3 and 4, so the"
-              + " effective POM does not change.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Application maintenance)",
-          "mvnup CompatibilityFixStrategy.fixDeprecatedPropertyExpressions",
-          "Experiment: effective POM of Maven 3.9.16 vs 4.0.0-rc-7");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Set<String> shadowed = new HashSet<>(pom.properties().keySet());
-      project.ancestors(pom).forEach(a -> shadowed.addAll(a.properties().keySet()));
-      pom.root()
-          .descendants()
-          .forEach(element -> {
-            for (Attribute attribute : element.attributes()) {
-              scan(pom, element, attribute.valueStart(), attribute.valueEnd(), shadowed, findings);
+        /**
+         * Inserts children into several container paths at once. Containers that are missing are
+         * created exactly once, even when several paths share them (e.g. build/plugins and
+         * build/pluginManagement/plugins both need a new {@code <build>}).
+         */
+        static void addChildren(
+                PomEditor editor, XmlElement base, Map<List<String>, List<XmlSnippet>> byPath) {
+            Map<XmlElement, Trie> missingByAnchor = new LinkedHashMap<>();
+            for (Map.Entry<List<String>, List<XmlSnippet>> entry : byPath.entrySet()) {
+                List<String> path = entry.getKey();
+                int depth = existingDepth(base, path);
+                XmlElement anchor = follow(base, path.subList(0, depth));
+                if (depth == path.size()) {
+                    for (XmlSnippet child : entry.getValue()) {
+                        XmlEdit.insertChild(editor.edits(), anchor, child, Position.last());
+                    }
+                } else {
+                    missingByAnchor
+                            .computeIfAbsent(anchor, a -> new Trie(""))
+                            .add(path.subList(depth, path.size()), entry.getValue());
+                }
             }
-            for (Node child : element.children()) {
-              if (child instanceof Text) {
-                scan(pom, element, child.start(), child.end(), shadowed, findings);
-              }
+            missingByAnchor.forEach((anchor, trie) -> insertMissing(editor, base, anchor, trie));
+        }
+
+        /** Returns how many leading elements of {@code path} exist below {@code base}. */
+        private static int existingDepth(XmlElement base, List<String> path) {
+            XmlElement current = base;
+            int depth = 0;
+            while (depth < path.size() && current.child(path.get(depth)).isPresent()) {
+                current = current.child(path.get(depth)).get();
+                depth++;
             }
-          });
-    }
-
-    private static void scan(
-        Pom pom,
-        Element element,
-        int start,
-        int end,
-        Set<String> shadowed,
-        List<Finding> findings) {
-      Matcher matcher = DEPRECATED.matcher(pom.document().text()).region(start, end);
-      while (matcher.find()) {
-        String name = matcher.group(1);
-        if (shadowed.contains(name)) {
-          continue;
+            return depth;
         }
-        String replacement =
-            "${project." + (name.startsWith("pom.") ? name.substring(4) : name) + "}";
-        String message =
-            "Replaced " + matcher.group() + " with " + replacement + " in <" + element.name() + ">";
-        findings.add(
-            Poms.textFinding(
-                pom.path(),
-                pom.document().lineOf(matcher.start()),
-                message,
-                matcher.start(),
-                matcher.end(),
-                replacement));
-      }
-    }
 
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return Poms.textEdit(finding);
-    }
-  }
-
-  /**
-   * Removes {@code combine.children} / {@code combine.self} attributes with values Maven 4 rejects.
-   *
-   * <p>Verified with Maven 4.0.0-rc-7: "Unsupported value 'override' for combine.children
-   * attribute" is a build error.
-   */
-  static final class CombineAttributesRule extends PomRule {
-    private static final Map<String, Set<String>> VALID =
-        Map.of(
-            "combine.children",
-            Set.of("append", "merge"),
-            "combine.self",
-            Set.of("override", "merge", "remove"));
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "combine-attributes",
-          RuleKind.REQUIRED,
-          "Remove combine.children / combine.self attributes with unsupported values",
-          "Maven 4 fails on values other than append/merge (combine.children) and"
-              + " override/merge/remove (combine.self). Maven 3 silently ignored such values, i.e."
-              + " used the default merge, so removing the attribute keeps the Maven 3 behaviour.",
-          "https://issues.apache.org/jira/browse/MNG-8513",
-          "mvnup CompatibilityFixStrategy.fixUnsupportedCombineChildrenAttributes",
-          "Experiment with Maven 4.0.0-rc-7");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      pom.root()
-          .descendants()
-          .forEach(element -> {
-            for (Attribute attribute : element.attributes()) {
-              Set<String> valid = VALID.get(attribute.name());
-              if (valid != null && !valid.contains(attribute.value())) {
-                String message =
-                    "Removed "
-                        + attribute.name()
-                        + "=\""
-                        + attribute.value()
-                        + "\" from <"
-                        + element.name()
-                        + ">";
-                findings.add(
-                    Finding.fix(pom, element, message).with("attribute", attribute.name()));
-              }
+        private static XmlElement follow(XmlElement base, List<String> existingPath) {
+            XmlElement current = base;
+            for (String step : existingPath) {
+                current = current.child(step).orElseThrow();
             }
-          });
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Attribute attribute = finding.element().attribute(finding.value("attribute")).orElseThrow();
-      return List.of(pom.removeAttribute(attribute));
-    }
-  }
-
-  /**
-   * Removes duplicate dependency declarations, which are a build error in Maven 4.
-   *
-   * <p>Maven 3 only warned and used the last declaration at the position of the first one (see
-   * {@code DefaultModelNormalizer.mergeDuplicates}); the fix reproduces exactly that.
-   */
-  static final class DuplicateDependenciesRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "duplicate-dependencies",
-          RuleKind.REQUIRED,
-          "Remove duplicate dependency declarations",
-          "'dependencies.dependency.(groupId:artifactId:type:classifier) must be unique' is a"
-              + " warning in Maven 3 and an error in Maven 4. Maven 3 kept the last declaration in"
-              + " the place of the first; the fix leaves exactly that declaration, so the effective"
-              + " POM does not change.",
-          "Maven 4.0.0-rc-7 DefaultModelValidator (validate20UniqueDependencies)",
-          "https://github.com/apache/maven/blob/maven-3.9.x/maven-model-builder/src/main/java/org/apache/maven/model/normalization/DefaultModelNormalizer.java",
-          "Experiment with Maven 4.0.0-rc-7");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      for (Element list : pom.dependencyLists()) {
-        Map<String, List<Element>> byKey = new LinkedHashMap<>();
-        list.elements("dependency")
-            .forEach(d -> byKey.computeIfAbsent(key(d), k -> new ArrayList<>()).add(d));
-        for (Map.Entry<String, List<Element>> group : byKey.entrySet()) {
-          if (group.getValue().size() > 1) {
-            String message =
-                "Removed "
-                    + (group.getValue().size() - 1)
-                    + " duplicate declaration(s) of dependency "
-                    + group.getKey()
-                    + "; kept the last one, which is the one Maven 3 used";
-            findings.add(Finding.fix(pom, group.getValue().get(0), message));
-          }
+            return current;
         }
-      }
-    }
 
-    private static String key(Element dependency) {
-      String type = dependency.childText("type").filter(t -> !t.isEmpty()).orElse("jar");
-      String classifier = dependency.childText("classifier").map(c -> ":" + c).orElse("");
-      return dependency.childText("groupId").orElse("")
-          + ":"
-          + dependency.childText("artifactId").orElse("")
-          + ":"
-          + type
-          + classifier;
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element first = finding.element();
-      List<Element> group =
-          first.parent().orElseThrow().elements("dependency").stream()
-              .filter(d -> key(d).equals(key(first)))
-              .toList();
-      Element last = group.get(group.size() - 1);
-      List<Change> changes = new ArrayList<>();
-      if (!pom.source(first).equals(pom.source(last))) {
-        changes.add(new Edit(pom.path(), first.start(), first.end(), pom.source(last)));
-      }
-      group.stream().skip(1).forEach(duplicate -> changes.add(pom.remove(duplicate)));
-      return changes;
-    }
-  }
-
-  /**
-   * Merges or removes duplicate plugin declarations, which are a build error in Maven 4.
-   *
-   * <p>Only the cases that cannot change behaviour are fixed automatically: identical declarations,
-   * and declarations whose child elements do not overlap. Everything else is reported, because
-   * merging overlapping configuration needs a human decision.
-   */
-  static final class DuplicatePluginsRule extends PomRule {
-    private static final Set<String> IDENTITY = Set.of("groupId", "artifactId");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "duplicate-plugins",
-          RuleKind.REQUIRED,
-          "Merge duplicate plugin declarations",
-          "'build.plugins.plugin.(groupId:artifactId) must be unique' is a warning in Maven 3 and"
-              + " an error in Maven 4. Maven 3 merged the declarations; the fix does the same"
-              + " textually when the declarations are identical or do not overlap, and reports the"
-              + " rest.",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Duplicate plugin"
-              + " declaration)",
-          "Maven 4.0.0-rc-7 DefaultModelValidator (validate20RawPlugins)",
-          "Experiment with Maven 4.0.0-rc-7");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Map<String, Element> firstByContainerAndKey = new HashMap<>();
-      for (PluginDeclaration declaration : pom.plugins()) {
-        Element plugin = declaration.element();
-        String key = plugin.parent().orElseThrow().start() + "/" + declaration.key();
-        Element first = firstByContainerAndKey.putIfAbsent(key, plugin);
-        if (first == null) {
-          continue;
+        /** Inserts the missing containers below one anchor; a new build goes before profiles. */
+        private static void insertMissing(
+                PomEditor editor, XmlElement base, XmlElement anchor, Trie trie) {
+            for (Trie node : trie.children.values()) {
+                boolean newBuild = anchor.equals(base) && "build".equals(node.name);
+                Position position =
+                        newBuild
+                                ? Position.beforeFirstOf(anchor, AFTER_BUILD.toArray(new String[0]))
+                                : Position.last();
+                XmlEdit.insertChild(editor.edits(), anchor, node.toSnippet(), position);
+            }
         }
-        if (identical(pom, first, plugin) || mergeable(first, plugin)) {
-          String message =
-              "Merged duplicate declaration of plugin " + declaration.key() + " into the first one";
-          findings.add(
-              new Finding(
-                  pom.path(), pom.line(plugin), message, true, List.of(first, plugin), Map.of()));
-        } else {
-          String message =
-              "Plugin "
-                  + declaration.key()
-                  + " is declared twice with overlapping content (first at line "
-                  + pom.line(first)
-                  + "); Maven 4 fails on this. Merge the two declarations by hand.";
-          findings.add(Finding.note(pom, plugin, message));
+
+        /** A tree of element names to create, with the leaf snippets to put into them. */
+        private static final class Trie {
+            private final String name;
+            private final Map<String, Trie> children = new LinkedHashMap<>();
+            private final List<XmlSnippet> leaves = new ArrayList<>();
+
+            Trie(String name) {
+                this.name = name;
+            }
+
+            void add(List<String> path, List<XmlSnippet> snippets) {
+                Trie node = this;
+                for (String part : path) {
+                    node = node.children.computeIfAbsent(part, Trie::new);
+                }
+                node.leaves.addAll(snippets);
+            }
+
+            XmlSnippet toSnippet() {
+                List<XmlSnippet> content = new ArrayList<>(leaves);
+                children.values().forEach(c -> content.add(c.toSnippet()));
+                return XmlSnippet.of(name, content);
+            }
         }
-      }
-    }
 
-    private static boolean identical(Pom pom, Element first, Element second) {
-      return pom.source(first)
-          .replaceAll("\\s+", "")
-          .equals(pom.source(second).replaceAll("\\s+", ""));
-    }
-
-    private static boolean mergeable(Element first, Element second) {
-      Set<String> existing =
-          first.elements().stream().map(Element::name).collect(Collectors.toSet());
-      return transferable(first, second).stream().noneMatch(e -> existing.contains(e.name()))
-          && sameOrMissing(first, second, "version");
-    }
-
-    private static boolean sameOrMissing(Element first, Element second, String name) {
-      Optional<String> a = first.childText(name);
-      Optional<String> b = second.childText(name);
-      return a.isEmpty() || b.isEmpty() || a.equals(b);
-    }
-
-    private static List<Element> transferable(Element first, Element second) {
-      return second.elements().stream()
-          .filter(e -> !IDENTITY.contains(e.name()))
-          .filter(e -> !(e.name().equals("version") && first.child("version").isPresent()))
-          .toList();
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element first = finding.elements().get(0);
-      Element second = finding.elements().get(1);
-      List<Change> changes = new ArrayList<>();
-      List<Element> moved = identical(pom, first, second) ? List.of() : transferable(first, second);
-      if (!moved.isEmpty()) {
-        changes.add(pom.appendSources(first, moved));
-      }
-      changes.add(pom.remove(second));
-      return changes;
-    }
-  }
-
-  /**
-   * Makes {@code <relativePath>} point at the parent it claims to point at.
-   *
-   * <p>Maven 4.0.0-rc-7 treats an explicit {@code relativePath} that leads to no POM, or to a POM
-   * with other coordinates, as fatal, and warns when the default {@code ../pom.xml} is a different
-   * artifact ({@code DefaultModelBuilder.wrongParentRelativePath / mismatchRelativePathAndGA}).
-   */
-  static final class ParentRelativePathRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "parent-relative-path",
-          RuleKind.REQUIRED,
-          "Correct parent relativePath entries that do not lead to the declared parent",
-          "Maven 3 fell back to the reactor or the repository when relativePath was wrong; Maven 4"
-              + " fails for an explicit wrong path and warns for a wrong default. Pointing the path"
-              + " at the real parent, or writing <relativePath/> for a parent that only exists in a"
-              + " repository, resolves the same parent as before.",
-          "Maven 4.0.0-rc-7 DefaultModelBuilder (readParentLocally, mismatchRelativePathAndGA)",
-          "mvnup CompatibilityFixStrategy.fixIncorrectParentRelativePaths",
-          "https://issues.apache.org/jira/browse/MNG-5146");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Optional<Element> parent = pom.parentElement();
-      if (parent.isEmpty() || parent.get().childText("artifactId").orElse("").isEmpty()) {
-        return;
-      }
-      ParentLink link = project.parentOf(pom);
-      Optional<String> declared = parent.get().childText("relativePath");
-      if (link.viaRelativePath() || declared.map(String::isEmpty).orElse(false)) {
-        return;
-      }
-      if (link.kind() == ParentKind.IN_PROJECT) {
-        String correct = ProjectPaths.relativize(pom.directory(), link.pom().orElseThrow().path());
-        String message =
-            "Set parent relativePath to "
-                + correct
-                + " (was: "
-                + declared.orElse("default ../pom.xml")
-                + ")";
-        findings.add(Finding.fix(pom, parent.get(), message).with("path", correct));
-      } else if (declared.isPresent()
-          || project.pomAt(ProjectPaths.resolve(pom.directory(), "..")).isPresent()) {
-        String message =
-            "Set <relativePath/> because the parent is not at "
-                + declared.orElse("the default ../pom.xml")
-                + "; it is resolved from the repository as before";
-        findings.add(Finding.fix(pom, parent.get(), message).with("path", ""));
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element parent = finding.element();
-      Snippet snippet = Snippet.leaf("relativePath", finding.value("path"));
-      Optional<Element> existing = parent.child("relativePath");
-      if (existing.isPresent()) {
-        return List.of(pom.replace(existing.get(), snippet));
-      }
-      return List.of(
-          pom.insertChildAfter(parent, Set.of("groupId", "artifactId", "version"), snippet));
-    }
-  }
-
-  /**
-   * Fixes expressions in repository URLs.
-   *
-   * <p>Maven 4 interpolates repository URLs early and validates the result; <code>${basedir}</code>
-   * is not among the supported directory expressions, <code>${project.basedir}</code> is.
-   */
-  static final class RepositoryUrlExpressionsRule extends PomRule {
-    private static final Pattern EXPRESSION = Pattern.compile("\\$\\{([^${}]+)}");
-    private static final Set<String> SUPPORTED =
-        Set.of(
-            "project.basedir",
-            "project.basedir.uri",
-            "project.rootDirectory",
-            "project.rootDirectory.uri",
-            "basedir");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "repository-url-expressions",
-          RuleKind.REQUIRED,
-          "Use ${project.basedir} in repository URLs and report expressions Maven 4 cannot resolve",
-          "Maven 4 resolves repository URLs before the full model is built. ${project.basedir} has"
-              + " the same value as ${basedir}. Other expressions must be defined in the POM"
-              + " hierarchy or passed as user properties; those that are not are reported.",
-          "https://issues.apache.org/jira/browse/MNG-8465",
-          "Maven 4.0.0-rc-5 release notes (#11140)",
-          "mvnup CompatibilityFixStrategy.fixUnsupportedRepositoryExpressions");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      for (Element repository : Poms.repositories(pom)) {
-        Optional<Element> url = repository.child("url");
-        if (url.isEmpty()) {
-          continue;
+        /**
+         * Removes an element; when it is the only child of its container (and the container holds
+         * nothing else but whitespace) the container is removed instead, recursively, but never
+         * {@code <project>} or {@code <profile>}.
+         */
+        static void removeWithEmptyContainers(PomEditor editor, XmlElement element, String detail) {
+            XmlElement target = element;
+            while (target.parent().isPresent()) {
+                XmlElement parent = target.parent().get();
+                if ("project".equals(parent.name())
+                        || "profile".equals(parent.name())
+                        || parent.children().size() != 1) {
+                    break;
+                }
+                String text = parent.document().text();
+                String rest =
+                        text.substring(parent.startTagEnd(), target.start())
+                                + text.substring(target.end(), parent.contentEnd());
+                if (!rest.isBlank()) {
+                    break;
+                }
+                target = parent;
+            }
+            editor.remove(target, detail);
         }
-        String text = url.get().text();
-        if (text.contains("${basedir}")) {
-          String fixed = text.replace("${basedir}", "${project.basedir}");
-          findings.add(
-              Finding.fix(pom, url.get(), "Replaced ${basedir} in repository URL: " + fixed)
-                  .with("url", fixed));
+
+        /**
+         * Returns whether an element is inside a plugin {@code <configuration>} (free-form XML).
+         */
+        static boolean insideConfiguration(XmlElement element) {
+            Optional<XmlElement> current = element.parent();
+            while (current.isPresent()) {
+                if ("configuration".equals(current.get().name())) {
+                    return true;
+                }
+                current = current.get().parent();
+            }
+            return false;
         }
-        Matcher matcher = EXPRESSION.matcher(text);
-        while (matcher.find()) {
-          String name = matcher.group(1);
-          if (!SUPPORTED.contains(name) && project.property(pom, name).isEmpty()) {
-            String message =
-                "Repository URL uses ${"
-                    + name
-                    + "}, which is not defined in the POM hierarchy. Maven 4 validates"
-                    + " repository URLs early: make sure the property is always passed (-D"
-                    + name
-                    + "=...) or define it.";
-            findings.add(Finding.note(pom, url.get(), message));
-          }
+
+        /** Returns all elements of a POM (depth-first) including the root. */
+        static List<XmlElement> allElements(Pom pom) {
+            List<XmlElement> all = new ArrayList<>();
+            all.add(pom.project());
+            all.addAll(pom.project().descendants());
+            return all;
         }
-      }
-    }
 
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.setText(finding.element(), finding.value("url")));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().endsWith("epository") && difference.after().contains("file:");
-    }
-  }
-
-  /**
-   * Switches repository URLs from HTTP to HTTPS.
-   *
-   * <p>Since Maven 3.8.1 the built-in mirror {@code maven-default-http-blocker} blocks every
-   * external {@code http://} repository, so such a URL cannot have worked without a mirror.
-   */
-  static final class HttpsRepositoriesRule extends PomRule {
-    private static final String CENTRAL = "https://repo.maven.apache.org/maven2";
-    private static final Map<String, String> WELL_KNOWN =
-        Map.of(
-            "http://repo1.maven.org/maven2", CENTRAL,
-            "http://repo.maven.apache.org/maven2", CENTRAL,
-            "http://central.maven.org/maven2", CENTRAL);
-    private static final Pattern LOCAL =
-        Pattern.compile("^http://(localhost|127\\.0\\.0\\.1|\\[::1])([:/].*)?$");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "https-repositories",
-          RuleKind.REQUIRED,
-          "Use https:// for repository URLs",
-          "Maven blocks external http:// repositories (maven-default-http-blocker, since 3.8.1,"
-              + " unchanged in Maven 4). An http URL therefore only worked through a mirror, which"
-              + " is independent of the URL in the POM. Retired Maven Central host names are mapped"
-              + " to the canonical URL. localhost is not blocked and is left alone.",
-          "https://maven.apache.org/docs/3.8.1/release-notes.html",
-          "mvnup RepositoryHttpsUpgradeStrategy");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      for (Element repository : Poms.repositories(pom)) {
-        Optional<Element> url = repository.child("url");
-        String text = url.map(Element::text).orElse("");
-        if (text.startsWith("http://") && !LOCAL.matcher(text).matches()) {
-          String fixed = secure(text);
-          findings.add(
-              Finding.fix(pom, url.get(), "Changed repository URL " + text + " to " + fixed)
-                  .with("url", fixed));
+        /** Returns the configuration elements of a plugin (plugin-level and per execution). */
+        static List<XmlElement> configurations(XmlElement plugin) {
+            List<XmlElement> result = new ArrayList<>();
+            plugin.child("configuration").ifPresent(result::add);
+            plugin.child("executions")
+                    .ifPresent(ex ->
+                            ex.children("execution")
+                                    .forEach(e -> e.child("configuration").ifPresent(result::add)));
+            return result;
         }
-      }
-    }
 
-    private static String secure(String url) {
-      String withoutSlash = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
-      String mapped = WELL_KNOWN.get(withoutSlash);
-      if (mapped != null) {
-        return url.endsWith("/") ? mapped + "/" : mapped;
-      }
-      return "https://" + url.substring("http://".length());
-    }
+        /**
+         * Returns the {@code <plugin>} with the given groupId:artifactId key in the container at
+         * {@code path} below the project element (e.g. build/pluginManagement/plugins).
+         */
+        static Optional<XmlElement> pluginIn(Pom pom, List<String> path, String key) {
+            Optional<XmlElement> container = Optional.of(pom.project());
+            for (String step : path) {
+                container = container.flatMap(c -> c.child(step));
+            }
+            return container.flatMap(c ->
+                    c.children("plugin").stream()
+                            .filter(p ->
+                                    PluginRef.of(p).map(r -> r.key().equals(key)).orElse(false))
+                            .findFirst());
+        }
 
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.setText(finding.element(), finding.value("url")));
+        /** Builds a {@code <plugin>} snippet with coordinates and a version. */
+        static XmlSnippet pluginSnippet(String groupId, String artifactId, String version) {
+            return XmlSnippet.of(
+                    "plugin",
+                    XmlSnippet.text("groupId", groupId),
+                    XmlSnippet.text("artifactId", artifactId),
+                    XmlSnippet.text("version", version));
+        }
     }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().endsWith("epository")
-          && difference.before().contains("http://")
-          && difference.after().contains("https://");
-    }
-  }
-
-  /**
-   * Shared logic of the two Enforcer rules: find the version requirement and where it is defined.
-   */
-  abstract static class EnforcerRequirementRule implements Rule {
-    private static final String ENFORCER = DEFAULT_PLUGIN_GROUP + ":maven-enforcer-plugin";
 
     /**
-     * Returns the name of the Enforcer rule element this rule maintains.
-     *
-     * @return for example {@code requireMavenVersion}
+     * Rewrites {@code ${...}} expressions in element text outside comments. Used by rules that
+     * replace deprecated expressions.
      */
-    abstract String enforcerRule();
+    static final class ExpressionRewriter {
+        private ExpressionRewriter() {}
 
-    /**
-     * Returns the lowest version the requirement must demand.
-     *
-     * @param project the project
-     * @return the minimum
-     */
-    abstract String minimum(Project project);
-
-    /**
-     * Maps a bound of the requirement to a form comparable with {@link #minimum}.
-     *
-     * @param bound a bound as written in the POM
-     * @return the comparable form
-     */
-    abstract String normalize(String bound);
-
-    @Override
-    public final List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      Set<String> seen = new HashSet<>();
-      String minimum = minimum(project);
-      for (Pom pom : project.poms()) {
-        checkInherited(project, pom, minimum, findings);
-        for (PluginDeclaration declaration : Poms.declarations(pom, ENFORCER)) {
-          for (Element configuration : Poms.configurations(declaration.element())) {
-            configuration
-                .find("rules", enforcerRule(), "version")
-                .ifPresent(v -> check(project, pom, v, minimum, seen, findings));
-          }
-        }
-      }
-      return findings;
-    }
-
-    private void check(
-        Project project,
-        Pom pom,
-        Element version,
-        String minimum,
-        Set<String> seen,
-        List<Finding> findings) {
-      Optional<Poms.ValueSite> site = Poms.valueSite(project, pom, version);
-      Optional<VersionRequirement> requirement =
-          site.flatMap(s -> VersionRequirement.parse(s.value()));
-      if (requirement.isEmpty()) {
-        String message =
-            enforcerRule()
-                + " version '"
-                + version.text()
-                + "' could not be evaluated; make sure it allows "
-                + minimum
-                + ".";
-        findings.add(Finding.note(pom, version, message));
-        return;
-      }
-      Optional<String> raised = requirement.get().raisedTo(minimum, this::normalize);
-      String key = site.get().pom().path() + "@" + site.get().element().start();
-      if (raised.isPresent() && seen.add(key)) {
-        String message =
-            "Changed " + enforcerRule() + " from " + site.get().value() + " to " + raised.get();
-        findings.add(
-            Finding.fix(site.get().pom(), site.get().element(), message)
-                .with("version", raised.get()));
-      }
-    }
-
-    /** Reports a requirement in a parent outside the project that rejects the minimum. */
-    private void checkInherited(Project project, Pom pom, String minimum, List<Finding> findings) {
-      ParentKind kind = project.parentOf(pom).kind();
-      if (kind != ParentKind.REPOSITORY && kind != ParentKind.OUTSIDE) {
-        return;
-      }
-      for (Pom ancestor : project.ancestors(pom)) {
-        for (PluginDeclaration declaration : Poms.declarations(ancestor, ENFORCER)) {
-          for (Element configuration : Poms.configurations(declaration.element())) {
-            Optional<String> inherited =
-                configuration
-                    .find("rules", enforcerRule(), "version")
-                    .flatMap(v -> project.interpolate(pom, v.text()));
-            boolean rejects =
-                inherited
-                    .flatMap(VersionRequirement::parse)
-                    .map(r -> !r.allows(minimum, this::normalize))
-                    .orElse(false);
-            if (rejects) {
-              String message =
-                  "The parent POM "
-                      + ancestor.path()
-                      + " enforces "
-                      + enforcerRule()
-                      + " "
-                      + inherited.get()
-                      + ", which rejects "
-                      + minimum
-                      + ". Update the parent or override the rule in this POM.";
-              findings.add(Finding.note(pom, pom.parentElement().orElseThrow(), message));
+        /**
+         * Applies {@code rewrite} to every leaf element's raw content (comments kept as is) and
+         * records the edits; returns the number of rewritten elements.
+         */
+        static int rewriteLeaves(PomEditor editor, Function<String, String> rewrite, String what) {
+            int count = 0;
+            for (XmlElement element : PomSections.allElements(editor.pom())) {
+                if (!element.children().isEmpty() || element.selfClosing()) {
+                    continue;
+                }
+                String raw = element.rawContent();
+                String rewritten = rewriteOutsideComments(raw, rewrite);
+                if (!rewritten.equals(raw) && editor.claim(element)) {
+                    editor.edits().replace(element.startTagEnd(), element.contentEnd(), rewritten);
+                    editor.note(
+                            what
+                                    + " in <"
+                                    + element.name()
+                                    + "> (line "
+                                    + element.document().lineOf(element.start())
+                                    + "): "
+                                    + raw.trim()
+                                    + " -> "
+                                    + rewritten.trim());
+                    count++;
+                }
             }
-          }
+            return count;
         }
-      }
-    }
 
-    @Override
-    public final List<Change> apply(Project project, Finding finding) {
-      Pom pom = project.pom(finding.file()).orElseThrow();
-      return List.of(pom.setText(finding.element(), finding.value("version")));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().equals("plugin") && difference.key().equals(ENFORCER);
-    }
-  }
-
-  /** Makes an existing {@code requireMavenVersion} rule demand the target Maven version. */
-  static final class EnforcerMavenVersionRule extends EnforcerRequirementRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "enforcer-maven-version",
-          RuleKind.REQUIRED,
-          "Raise an existing Enforcer requireMavenVersion to Maven " + TARGET_MAVEN_VERSION,
-          "Ranges such as [3.6,4) reject Maven 4 and stop the build. After the migration the POMs"
-              + " use model 4.1.0, which Maven 3 cannot read, so the requirement is set to the"
-              + " target version instead of merely being widened. An upper bound above the target"
-              + " version is kept.",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Install and use Maven"
-              + " 4)",
-          "mvnup EnforcerVersionRangeStrategy",
-          "https://maven.apache.org/enforcer/enforcer-rules/requireMavenVersion.html");
-    }
-
-    @Override
-    String enforcerRule() {
-      return "requireMavenVersion";
-    }
-
-    @Override
-    String minimum(Project project) {
-      return TARGET_MAVEN_VERSION;
-    }
-
-    @Override
-    String normalize(String bound) {
-      return bound;
-    }
-  }
-
-  /** Writes the minimum build JDK into an existing {@code requireJavaVersion} rule. */
-  static final class EnforcerJavaVersionRule extends EnforcerRequirementRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "enforcer-java-version",
-          RuleKind.REQUIRED,
-          "Raise an existing Enforcer requireJavaVersion to the minimum build JDK",
-          "requireJavaVersion checks the JDK that runs Maven. Maven 4 needs Java 17, and the"
-              + " plugins the project uses may need more; a lower bound below that minimum would"
-              + " promise something that cannot work. The compilation target (maven.compiler.*) is"
-              + " not touched by this rule.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Required Java version)",
-          "https://maven.apache.org/enforcer/enforcer-rules/requireJavaVersion.html");
-    }
-
-    @Override
-    String enforcerRule() {
-      return "requireJavaVersion";
-    }
-
-    @Override
-    String minimum(Project project) {
-      return Integer.toString(JavaRequirement.of(project).minimum());
-    }
-
-    @Override
-    String normalize(String bound) {
-      OptionalInt feature = Versions.javaFeature(bound);
-      return feature.isPresent() ? Integer.toString(feature.getAsInt()) : bound;
-    }
-  }
-
-  /**
-   * Upgrades plugins only where the current version does not work with the target Maven version.
-   *
-   * <p>See {@link PluginFixes} for the table and its sources. Three situations are handled: a
-   * version written in a project POM (literal or through a property), a version inherited from a
-   * parent outside the project (overridden in the top-most project POM), and one plugin that was
-   * replaced by a successor under different coordinates.
-   */
-  static final class PluginUpgradeRule implements Rule {
-    private static final String SHADE = DEFAULT_PLUGIN_GROUP + ":maven-shade-plugin";
-    private static final String SHADE_TRANSFORMERS = "org.apache.maven.plugins.shade.resource.";
-    private static final String OLD_SCALA = "org.scala-tools:maven-scala-plugin";
-    private static final PluginFix NEW_SCALA =
-        PluginFixes.forPlugin("net.alchim31.maven:scala-maven-plugin").orElseThrow();
-    private static final String ACTION = "action";
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "plugin-upgrades",
-          RuleKind.REQUIRED,
-          "Upgrade plugins whose current version fails with Maven "
-              + TARGET_MAVEN_VERSION
-              + " (or JDK 17)",
-          "Each plugin is moved to the lowest version known to work, never simply to the latest."
-              + " Plugins that work are not touched. Versions defined by a property are changed at"
-              + " the property unless it is shared with non-plugin artifacts. Versions inherited"
-              + " from an external parent are overridden in the top-most project POM.",
-          "mvnup PluginUpgradeStrategy.PLUGIN_UPGRADES (Maven 4.0.0-rc-7 source)",
-          "https://maven.apache.org/docs/4.0.0-rc-3/release-notes.html",
-          "Plugin descriptors on Maven Central (requiredJavaVersion)",
-          "Experiments with Maven 4.0.0-rc-7 (see REPORT.md)");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      Set<String> seen = new HashSet<>();
-      for (Pom pom : project.poms()) {
-        for (PluginDeclaration declaration : pom.plugins()) {
-          if (declaration.key().equals(OLD_SCALA)) {
-            String message =
-                "Replaced "
-                    + OLD_SCALA
-                    + " with "
-                    + NEW_SCALA.key()
-                    + ":"
-                    + NEW_SCALA.minimum()
-                    + ": "
-                    + NEW_SCALA.reason();
-            findings.add(Finding.fix(pom, declaration.element(), message).with(ACTION, "migrate"));
-            continue;
-          }
-          PluginFixes.forPlugin(declaration.key())
-              .ifPresent(fix -> checkDeclared(project, pom, declaration, fix, seen, findings));
-          for (Element dependency :
-              declaration
-                  .element()
-                  .child("dependencies")
-                  .map(d -> d.elements("dependency"))
-                  .orElse(List.of())) {
-            String key =
-                dependency.childText("groupId").orElse("")
-                    + ":"
-                    + dependency.childText("artifactId").orElse("");
-            PluginFixes.forDependency(key)
-                .ifPresent(
-                    fix -> checkVersion(project, pom, dependency, fix, false, seen, findings));
-          }
+        private static String rewriteOutsideComments(String raw, Function<String, String> rewrite) {
+            StringBuilder sb = new StringBuilder();
+            int i = 0;
+            while (i < raw.length()) {
+                int comment = raw.indexOf("<!--", i);
+                if (comment < 0) {
+                    sb.append(rewrite.apply(raw.substring(i)));
+                    break;
+                }
+                sb.append(rewrite.apply(raw.substring(i, comment)));
+                int end = raw.indexOf("-->", comment);
+                int stop = end < 0 ? raw.length() : end + 3;
+                sb.append(raw, comment, stop);
+                i = stop;
+            }
+            return sb.toString();
         }
-        checkInherited(project, pom, findings);
-      }
-      return findings;
     }
 
-    private void checkDeclared(
-        Project project,
-        Pom pom,
-        PluginDeclaration declaration,
-        PluginFix fix,
-        Set<String> seen,
-        List<Finding> findings) {
-      Element plugin = declaration.element();
-      if (declaration.key().equals(SHADE) && usesCustomTransformers(project, pom)) {
-        if (needsUpgrade(project, pom, plugin, fix)) {
-          String message =
-              "maven-shade-plugin is below "
-                  + fix.minimum()
-                  + " but uses custom ResourceTransformers, which may depend on libraries newer"
-                  + " shade versions no longer bring along. Upgrade it by hand.";
-          findings.add(Finding.note(pom, plugin, message));
+    // =============================================================================================
+    // 4b. RULES - POM model and structure
+    // =============================================================================================
+
+    /** Source references shared by several rules (full entries in SOURCES.md). */
+    static final class Src {
+        static final String MVNUP =
+                "mvnup source, tag maven-4.0.0-rc-7:"
+                    + " impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/mvnup/goals/";
+        static final String GUIDE =
+                "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html";
+        static final String WHATS_NEW = "https://maven.apache.org/whatsnewinmaven4.html";
+        static final String MVNUP_DOC = "https://maven.apache.org/tools/mvnup.html";
+        static final String MODEL_BUILDER =
+                "Maven 4.0.0-rc-7 source:"
+                    + " impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelBuilder.java";
+        static final String VALIDATOR =
+                "Maven 4.0.0-rc-7 source:"
+                    + " impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelValidator.java";
+        static final String INTERPOLATOR =
+                "Maven 4.0.0-rc-7 source:"
+                    + " impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelInterpolator.java";
+        static final String MDO =
+                "Maven 4.0.0-rc-7 source: api/maven-api-model/src/main/mdo/maven.mdo";
+        static final String HISTORY = "https://maven.apache.org/docs/history.html";
+        static final String RELEASE_NOTES =
+                "https://maven.apache.org/docs/4.0.0-rc-7/release-notes.html";
+
+        private Src() {}
+    }
+
+    /** Removes duplicated scalar elements that Maven 4's stricter parser rejects (last wins). */
+    static final class DuplicateElementsRule extends PerPomRule {
+        /** Containers whose children legitimately repeat (from the 4.1.0 POM schema). */
+        private static final Set<String> LIST_CONTAINERS =
+                Set.of(
+                        "dependencies",
+                        "plugins",
+                        "modules",
+                        "subprojects",
+                        "profiles",
+                        "repositories",
+                        "pluginRepositories",
+                        "extensions",
+                        "exclusions",
+                        "executions",
+                        "resources",
+                        "testResources",
+                        "notifiers",
+                        "contributors",
+                        "developers",
+                        "licenses",
+                        "mailingLists",
+                        "goals",
+                        "otherArchives",
+                        "includes",
+                        "excludes",
+                        "filters",
+                        "roles",
+                        "reports",
+                        "reportSets",
+                        "sources");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "duplicate-pom-elements",
+                    "Remove duplicated POM elements (the last occurrence wins, as in Maven 3)",
+                    Category.REQUIRED,
+                    "Maven 3 accepted a repeated scalar element (e.g. two <version> in one"
+                        + " <dependency>) and used the last one; Maven 4's POM parser rejects it."
+                        + " Keeping the last occurrence reproduces Maven 3's effective model."
+                        + " Free-form plugin <configuration> and list containers are never"
+                        + " touched.",
+                    List.of(Src.MVNUP + "DuplicateElementStrategy.java"));
         }
-        return;
-      }
-      String source = pom.source(plugin).toLowerCase(Locale.ROOT);
-      boolean errorProne = source.contains("errorprone") || source.contains("error_prone");
-      checkVersion(project, pom, plugin, fix, errorProne, seen, findings);
-    }
 
-    private static boolean needsUpgrade(Project project, Pom pom, Element holder, PluginFix fix) {
-      return holder
-          .child("version")
-          .flatMap(v -> Poms.valueSite(project, pom, v))
-          .flatMap(site -> fix.replacementFor(site.value(), false))
-          .isPresent();
-    }
-
-    private static boolean usesCustomTransformers(Project project, Pom pom) {
-      List<Pom> family = new ArrayList<>(List.of(pom));
-      family.addAll(project.ancestors(pom));
-      return family.stream()
-          .flatMap(p -> Poms.declarations(p, SHADE).stream())
-          .flatMap(d -> d.element().descendants())
-          .filter(e -> e.name().equals("transformer"))
-          .anyMatch(e ->
-              e.attribute("implementation")
-                  .map(a -> !a.value().startsWith(SHADE_TRANSFORMERS))
-                  .orElse(false));
-    }
-
-    private void checkVersion(
-        Project project,
-        Pom pom,
-        Element holder,
-        PluginFix fix,
-        boolean errorProne,
-        Set<String> seen,
-        List<Finding> findings) {
-      Optional<Element> version = holder.child("version").filter(v -> !v.text().isEmpty());
-      if (version.isEmpty()) {
-        return;
-      }
-      Optional<Poms.ValueSite> resolved = Poms.valueSite(project, pom, version.get());
-      if (resolved.map(r -> r.value().matches(".*[\\[\\](),].*")).orElse(false)) {
-        return;
-      }
-      if (resolved.isEmpty()) {
-        if (fix.trigger() == FixTrigger.BELOW_MINIMUM) {
-          String message =
-              "Version "
-                  + version.get().text()
-                  + " of "
-                  + fix.key()
-                  + " cannot be resolved offline; Maven 4 needs at"
-                  + " least "
-                  + fix.minimum()
-                  + " ("
-                  + fix.reason()
-                  + ").";
-          findings.add(Finding.note(pom, version.get(), message));
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            dedupe(pom.project(), editor);
         }
-        return;
-      }
-      Optional<String> replacement = fix.replacementFor(resolved.get().value(), errorProne);
-      if (replacement.isEmpty()) {
-        return;
-      }
-      if (fix.artifactId().equals("quarkus-maven-plugin")
-          && Versions.compare(resolved.get().value(), "3") < 0) {
-        String message =
-            "quarkus-maven-plugin "
-                + resolved.get().value()
-                + " does not work with Maven 4, and version "
-                + fix.minimum()
-                + " needs Quarkus 3. Migrate the application to Quarkus 3 first.";
-        findings.add(Finding.note(pom, version.get(), message));
-        return;
-      }
-      boolean viaProperty = resolved.get().element() != version.get();
-      boolean shared = viaProperty && usedOutsidePlugins(project, resolved.get().element().name());
-      Poms.ValueSite site =
-          shared ? new Poms.ValueSite(pom, version.get(), resolved.get().value()) : resolved.get();
-      if (seen.add(site.pom().path() + "@" + site.element().start())) {
-        String where =
-            site.element() == version.get() ? "" : " (property " + site.element().name() + ")";
-        String message =
-            "Changed "
-                + fix.key()
-                + " from "
-                + site.value()
-                + " to "
-                + replacement.get()
-                + where
-                + ": "
-                + fix.reason();
-        findings.add(
-            Finding.fix(site.pom(), site.element(), message)
-                .with(ACTION, "set-version")
-                .with("version", replacement.get()));
-      }
-    }
 
-    private static boolean usedOutsidePlugins(Project project, String property) {
-      String expression = "${" + property + "}";
-      for (Pom pom : project.poms()) {
-        boolean elsewhere =
-            pom.root()
-                .descendants()
-                .filter(e -> e.elements().isEmpty() && e.text().contains(expression))
-                .anyMatch(e -> !isPluginVersion(e));
-        if (elsewhere) {
-          return true;
+        private void dedupe(XmlElement element, PomEditor editor) {
+            if ("configuration".equals(element.name())) {
+                return;
+            }
+            Set<XmlElement> removed = new HashSet<>();
+            if (!LIST_CONTAINERS.contains(element.name())) {
+                Map<String, XmlElement> last = new LinkedHashMap<>();
+                for (XmlElement child : element.children()) {
+                    XmlElement previous = last.put(child.name(), child);
+                    if (previous != null) {
+                        removed.add(previous);
+                        editor.remove(
+                                previous,
+                                "removed duplicate <"
+                                        + child.name()
+                                        + "> in "
+                                        + element.path()
+                                        + " (line "
+                                        + previous.document().lineOf(previous.start())
+                                        + "); the later one is kept");
+                    }
+                }
+            }
+            for (XmlElement child : element.children()) {
+                if (!removed.contains(child)) {
+                    dedupe(child, editor);
+                }
+            }
         }
-      }
-      return false;
     }
 
-    private static boolean isPluginVersion(Element element) {
-      if (!element.name().equals("version")) {
-        return false;
-      }
-      Optional<Element> holder = element.parent();
-      boolean plugin = holder.map(h -> h.name().equals("plugin")).orElse(false);
-      boolean pluginDependency =
-          holder
-              .flatMap(Element::parent)
-              .flatMap(Element::parent)
-              .map(h -> h.name().equals("plugin"))
-              .orElse(false);
-      return plugin || pluginDependency;
-    }
-
-    private void checkInherited(Project project, Pom pom, List<Finding> findings) {
-      ParentLink link = project.parentOf(pom);
-      if (link.kind() == ParentKind.UNRESOLVED) {
-        String message =
-            "The parent POM could not be read (not in the project, not in the local repository)."
-                + " Plugin versions inherited from it were not checked; build the project once or"
-                + " pass --local-repo, then run again.";
-        findings.add(Finding.note(pom, pom.parentElement().orElseThrow(), message));
-      }
-      if (link.kind() != ParentKind.REPOSITORY && link.kind() != ParentKind.OUTSIDE) {
-        return;
-      }
-      List<Pom> external = project.ancestors(pom);
-      for (String key : usedPlugins(project, pom, external)) {
-        Optional<PluginFix> fix = PluginFixes.forPlugin(key);
-        boolean decidedLocally =
-            Plugins.declaredVersion(pom, key, PluginSection.BUILD).isPresent()
-                || Plugins.declaredVersion(pom, key, PluginSection.MANAGEMENT).isPresent();
-        if (fix.isEmpty() || decidedLocally) {
-          continue;
+    /** Removes duplicate dependency and plugin declarations (last wins). */
+    static final class DuplicateDeclarationsRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "duplicate-declarations",
+                    "Remove duplicate dependency and plugin declarations (the last declaration"
+                            + " wins)",
+                    Category.REQUIRED,
+                    "Maven 3 only warned about a dependency (groupId:artifactId:type:classifier) or"
+                        + " plugin (groupId:artifactId) declared twice in the same section; Maven 4"
+                        + " fails ('must be unique but found duplicate declaration'). Maven 3's"
+                        + " model merging kept the last declaration, so the earlier one is removed."
+                        + " If the two declarations differ, the change log says so; --verify"
+                        + " compares the effective POMs.",
+                    List.of(
+                            Src.MVNUP + "DeduplicateDependenciesStrategy.java",
+                            Src.VALIDATOR,
+                            Src.GUIDE + "#Duplicate_plugin_declaration"));
         }
-        for (PluginSection section : List.of(PluginSection.BUILD, PluginSection.MANAGEMENT)) {
-          Optional<String> inherited =
-              external.stream()
-                  .map(e -> Plugins.declaredVersion(e, key, section))
-                  .flatMap(Optional::stream)
-                  .findFirst()
-                  .flatMap(v -> project.interpolate(pom, v));
-          Optional<String> replacement = inherited.flatMap(v -> fix.get().replacementFor(v, false));
-          if (replacement.isPresent()) {
-            String message =
-                "Overrode "
-                    + key
-                    + " "
-                    + inherited.get()
-                    + " inherited from the external parent with "
-                    + replacement.get()
-                    + ": "
-                    + fix.get().reason();
-            findings.add(
-                Finding.fix(pom, pom.root(), message)
-                    .with(ACTION, "override")
-                    .with("key", key)
-                    .with("version", replacement.get())
-                    .with("section", section.name()));
-            break;
-          }
-          if (inherited.isPresent()) {
-            break;
-          }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (XmlElement container : pom.dependencyContainers()) {
+                dedupe(
+                        container.children("dependency"),
+                        DuplicateDeclarationsRule::dependencyKey,
+                        container,
+                        editor);
+            }
+            for (XmlElement container : pom.pluginContainers()) {
+                dedupe(
+                        container.children("plugin"),
+                        p -> PluginRef.of(p).map(PluginRef::key),
+                        container,
+                        editor);
+            }
         }
-      }
-    }
 
-    private static Set<String> usedPlugins(Project project, Pom top, List<Pom> external) {
-      Set<String> used = new TreeSet<>();
-      List<Pom> family = new ArrayList<>(List.of(top));
-      family.addAll(project.descendantsOf(top));
-      for (Pom member : family) {
-        used.addAll(Plugins.lifecyclePlugins(member.packaging()));
-        member.plugins().stream()
-            .filter(d -> d.section() == PluginSection.BUILD)
-            .forEach(d -> used.add(d.key()));
-      }
-      for (Pom ancestor : external) {
-        ancestor.plugins().stream()
-            .filter(d -> d.section() == PluginSection.BUILD && !d.inProfile())
-            .forEach(d -> used.add(d.key()));
-      }
-      return used;
-    }
-
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      Pom pom = project.pom(finding.file()).orElseThrow();
-      return switch (finding.value(ACTION)) {
-        case "migrate" -> migrate(pom, finding.element());
-        case "override" -> override(pom, finding);
-        default -> List.of(pom.setText(finding.element(), finding.value("version")));
-      };
-    }
-
-    private static List<Change> migrate(Pom pom, Element plugin) {
-      List<Change> changes = new ArrayList<>();
-      String[] coordinates = NEW_SCALA.key().split(":");
-      plugin.child("groupId").ifPresent(g -> changes.add(pom.setText(g, coordinates[0])));
-      Element artifactId = plugin.child("artifactId").orElseThrow();
-      Optional<Element> version = plugin.child("version");
-      if (version.isPresent()) {
-        changes.add(pom.setText(artifactId, coordinates[1]));
-        changes.add(pom.setText(version.get(), NEW_SCALA.minimum()));
-      } else {
-        String eol = pom.document().lineSeparator() + pom.document().indentOf(artifactId);
-        String text = coordinates[1] + "</artifactId>" + eol + "<version>" + NEW_SCALA.minimum();
-        changes.add(new Edit(pom.path(), artifactId.openEnd(), artifactId.closeStart(), text));
-      }
-      return changes;
-    }
-
-    private static List<Change> override(Pom pom, Finding finding) {
-      String[] coordinates = finding.value("key").split(":");
-      PluginSection section = PluginSection.valueOf(finding.value("section"));
-      Snippet version = Snippet.leaf("version", finding.value("version"));
-      Optional<PluginDeclaration> existing =
-          Poms.declarations(pom, finding.value("key")).stream()
-              .filter(d -> d.section() == section && !d.inProfile())
-              .findFirst();
-      if (existing.isPresent()) {
-        return List.of(
-            pom.insertChildAfter(
-                existing.get().element(), Set.of("groupId", "artifactId"), version));
-      }
-      Snippet plugin =
-          Snippet.node(
-              "plugin",
-              Snippet.leaf("groupId", coordinates[0]),
-              Snippet.leaf("artifactId", coordinates[1]),
-              version);
-      List<String> path =
-          section == PluginSection.BUILD
-              ? List.of("build", "plugins")
-              : List.of("build", "pluginManagement", "plugins");
-      return List.of(Poms.appendAt(pom, pom.root(), path, plugin));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      boolean pluginCategory =
-          difference.category().equals("plugin") || difference.category().equals("managedPlugin");
-      boolean moved =
-          PluginFixes.forPlugin(difference.key())
-              .map(f ->
-                  difference.after().contains("version=" + f.minimum())
-                      || difference.after().contains("version=" + f.preRelease().orElse("?")))
-              .orElse(false);
-      boolean extraRules = difference.after().contains("extra-enforcer-rules");
-      return pluginCategory
-          && (moved
-              || extraRules
-              || difference.key().equals(OLD_SCALA)
-              || difference.key().equals(NEW_SCALA.key()));
-    }
-  }
-
-  /**
-   * Replaces core extensions that cannot be loaded by Maven 4.
-   *
-   * <p>Mirrors {@code AbstractUpgradeGoal.fixIncompatibleExtensions} of mvnup 4.0.0-rc-7.
-   */
-  static final class CoreExtensionsRule implements Rule {
-    private static final String FILE = ".mvn/extensions.xml";
-    private static final String CONFIG = ".mvn/maven.config";
-    private static final String NISSE_FLAG = "-Dnisse.compat.osDetector";
-    private static final String NISSE_VERSION = "0.4.4";
-    private static final Set<String> DEVELOCITY =
-        Set.of("develocity-maven-extension", "gradle-enterprise-maven-extension");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "core-extensions",
-          RuleKind.REQUIRED,
-          "Replace os-maven-plugin with Nisse and remove the Develocity extension in"
-              + " .mvn/extensions.xml",
-          "os-maven-plugin does not work as a Maven 4 core extension; the Maveniverse Nisse"
-              + " extension provides the same os.detected.* properties when"
-              + " -Dnisse.compat.osDetector is set, so POMs keep working unchanged. The Develocity"
-              + " / Gradle Enterprise extension depends on the SLF4J SimpleLogger that Maven 4 no"
-              + " longer ships; mvnup removes it, and so does this rule. Removing it disables build"
-              + " scans until the vendor supports Maven 4, which is reported in the change log.",
-          "mvnup AbstractUpgradeGoal.fixIncompatibleExtensions (Maven 4.0.0-rc-7 source)",
-          "https://maven.apache.org/docs/4.0.0-rc-3/release-notes.html",
-          "https://github.com/maveniverse/nisse");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      Optional<XmlFile> file = project.xml(FILE);
-      for (Element extension : file.map(f -> f.root().elements("extension")).orElse(List.of())) {
-        String groupId = extension.childText("groupId").orElse("");
-        String artifactId = extension.childText("artifactId").orElse("");
-        if (groupId.equals("kr.motd.maven") && artifactId.equals("os-maven-plugin")) {
-          String message =
-              "Replaced kr.motd.maven:os-maven-plugin with eu.maveniverse.maven.nisse:extension:"
-                  + NISSE_VERSION
-                  + " and added "
-                  + NISSE_FLAG
-                  + " to "
-                  + CONFIG;
-          findings.add(Finding.fix(file.get(), extension, message).with("action", "nisse"));
-        } else if (groupId.equals("com.gradle") && DEVELOCITY.contains(artifactId)) {
-          String message =
-              "Removed com.gradle:"
-                  + artifactId
-                  + " (cannot be loaded by Maven 4); build scans are disabled until"
-                  + " a Maven 4 compatible version is added back";
-          findings.add(Finding.fix(file.get(), extension, message).with("action", "remove"));
+        private static Optional<String> dependencyKey(XmlElement dependency) {
+            Optional<String> artifactId = dependency.childText("artifactId");
+            return artifactId.map(a ->
+                    dependency.childText("groupId").orElse("")
+                            + ":"
+                            + a
+                            + ":"
+                            + dependency.childText("type").orElse("jar")
+                            + ":"
+                            + dependency.childText("classifier").orElse(""));
         }
-      }
-      for (Pom pom : project.poms()) {
-        pom.root()
-            .descendants()
-            .filter(e ->
-                e.name().equals("extension")
-                    && e.childText("artifactId").orElse("").equals("os-maven-plugin"))
-            .forEach(e ->
-                findings.add(
-                    Finding.note(
-                        pom,
-                        e,
-                        "os-maven-plugin is used as a build extension. The Maven 4 release notes"
-                            + " name Nisse (eu.maveniverse.maven.nisse:extension in"
-                            + " .mvn/extensions.xml) as its replacement; verify that os.detected.*"
-                            + " properties still resolve.")));
-      }
-      return findings;
-    }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      XmlFile file = project.xml(FILE).orElseThrow();
-      Element extension = finding.element();
-      if (finding.value("action").equals("remove")) {
-        return List.of(file.remove(extension));
-      }
-      List<Change> changes = new ArrayList<>();
-      changes.add(
-          file.setText(extension.child("groupId").orElseThrow(), "eu.maveniverse.maven.nisse"));
-      changes.add(file.setText(extension.child("artifactId").orElseThrow(), "extension"));
-      extension.child("version").ifPresent(v -> changes.add(file.setText(v, NISSE_VERSION)));
-      Optional<TextFile> config = project.file(CONFIG);
-      if (config.isEmpty()) {
-        changes.add(new NewFile(CONFIG, NISSE_FLAG + "\n"));
-      } else if (!config.get().text().contains(NISSE_FLAG)) {
-        String text = config.get().text();
-        String eol = config.get().lineSeparator();
-        String separator = text.isEmpty() || text.endsWith("\n") ? "" : eol;
-        changes.add(new Edit(CONFIG, text.length(), text.length(), separator + NISSE_FLAG + eol));
-      }
-      return changes;
-    }
-  }
-
-  /**
-   * Excludes binary files from resource filtering.
-   *
-   * <p>mvnup adds a fixed list of extensions whenever filtering is enabled. This rule looks at the
-   * files that are actually in the filtered directories and only excludes what is there.
-   */
-  static final class ResourceFilteringRule extends PomRule {
-    private static final String RESOURCES = DEFAULT_PLUGIN_GROUP + ":maven-resources-plugin";
-    private static final String EXTENSIONS = "nonFilteredFileExtensions";
-    private static final Set<String> PLUGIN_DEFAULTS = Set.of("jpg", "jpeg", "gif", "bmp", "png");
-    private static final Set<String> BINARY =
-        Set.of(
-            "xlsx",
-            "xls",
-            "docx",
-            "doc",
-            "pptx",
-            "pdf",
-            "zip",
-            "tar",
-            "gz",
-            "jar",
-            "class",
-            "so",
-            "dll",
-            "exe",
-            "tiff",
-            "ico",
-            "woff",
-            "woff2",
-            "ttf",
-            "eot",
-            "mp3",
-            "mp4",
-            "swf",
-            "ser",
-            "keystore",
-            "jks",
-            "p12",
-            "pfx");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "resource-filtering-binaries",
-          RuleKind.REQUIRED,
-          "Exclude binary files that are present in filtered resource directories from filtering",
-          "With Maven 4, filtered resources are decoded strictly; a binary file in a directory with"
-              + " <filtering>true</filtering> fails with MalformedInputException where Maven 3"
-              + " silently passed it through (and possibly corrupted it). Excluding the extension"
-              + " copies the file unchanged.",
-          "https://github.com/apache/maven/issues/12455",
-          "mvnup ResourceFilteringStrategy",
-          "https://maven.apache.org/plugins/maven-resources-plugin/examples/binaries-filtering.html");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Set<String> present = new TreeSet<>();
-      for (Element resource : filteredResources(pom)) {
-        String fallback =
-            resource.name().equals("resource") ? "src/main/resources" : "src/test/resources";
-        String directory =
-            resource
-                .childText("directory")
-                .filter(d -> !d.isEmpty())
-                .orElse(fallback)
-                .replace("${basedir}/", "")
-                .replace("${project.basedir}/", "");
-        if (!directory.contains("${")) {
-          present.addAll(
-              project
-                  .surroundings()
-                  .fileExtensionsBelow(ProjectPaths.resolve(pom.directory(), directory)));
+        private static void dedupe(
+                List<XmlElement> items,
+                Function<XmlElement, Optional<String>> keyOf,
+                XmlElement container,
+                PomEditor editor) {
+            Map<String, XmlElement> last = new LinkedHashMap<>();
+            for (XmlElement item : items) {
+                Optional<String> key = keyOf.apply(item);
+                if (key.isEmpty()) {
+                    continue;
+                }
+                XmlElement previous = last.put(key.get(), item);
+                if (previous != null) {
+                    boolean identical =
+                            normalize(previous.source()).equals(normalize(item.source()));
+                    editor.remove(
+                            previous,
+                            "removed duplicate "
+                                    + item.name()
+                                    + " "
+                                    + key.get()
+                                    + " in "
+                                    + container.path()
+                                    + " (line "
+                                    + previous.document().lineOf(previous.start())
+                                    + ")"
+                                    + (identical
+                                            ? ""
+                                            : "; it differed from the kept declaration - please"
+                                                    + " review"));
+                    editor.key(
+                            ("plugin".equals(item.name()) ? "plugin:" : "dependency:") + key.get());
+                }
+            }
         }
-      }
-      present.retainAll(BINARY);
-      present.removeAll(configured(project, pom));
-      if (!present.isEmpty()) {
-        String message =
-            "Excluded binary file types from resource filtering: " + String.join(", ", present);
-        findings.add(
-            Finding.fix(pom, pom.root(), message).with("extensions", String.join(",", present)));
-      }
-    }
 
-    private static List<Element> filteredResources(Pom pom) {
-      List<Element> result = new ArrayList<>();
-      for (Element base : pom.modelBases()) {
-        base.find("build", "resources").ifPresent(r -> result.addAll(r.elements("resource")));
-        base.find("build", "testResources")
-            .ifPresent(r -> result.addAll(r.elements("testResource")));
-      }
-      return result.stream()
-          .filter(r -> r.childText("filtering").orElse("").equals("true"))
-          .toList();
-    }
-
-    private static Set<String> configured(Project project, Pom pom) {
-      Set<String> result = new HashSet<>(PLUGIN_DEFAULTS);
-      List<Pom> chain = new ArrayList<>(List.of(pom));
-      chain.addAll(project.ancestors(pom));
-      chain.stream()
-          .flatMap(p -> Poms.declarations(p, RESOURCES).stream())
-          .flatMap(d -> d.element().descendants())
-          .filter(e -> e.name().equals(EXTENSIONS))
-          .flatMap(e -> e.elements().stream())
-          .forEach(e -> result.add(e.text()));
-      return result;
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      List<Snippet> entries =
-          Arrays.stream(finding.value("extensions").split(","))
-              .map(e -> Snippet.leaf("nonFilteredFileExtension", e))
-              .toList();
-      Optional<PluginDeclaration> plugin =
-          Poms.declarations(pom, RESOURCES).stream()
-              .filter(d -> d.section() == PluginSection.BUILD && !d.inProfile())
-              .findFirst();
-      if (plugin.isEmpty()) {
-        Snippet declaration =
-            Snippet.node(
-                "plugin",
-                Snippet.leaf("artifactId", "maven-resources-plugin"),
-                Snippet.node("configuration", Snippet.node(EXTENSIONS, entries)));
-        return List.of(Poms.appendAt(pom, pom.root(), List.of("build", "plugins"), declaration));
-      }
-      Optional<Element> list = plugin.get().element().find("configuration", EXTENSIONS);
-      if (list.isPresent()) {
-        return List.of(pom.appendChildren(list.get(), entries));
-      }
-      return List.of(
-          Poms.appendAt(
-              pom,
-              plugin.get().element(),
-              List.of("configuration"),
-              Snippet.node(EXTENSIONS, entries)));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().equals("plugin")
-          && difference.key().equals(RESOURCES)
-          && difference.after().contains(EXTENSIONS);
-    }
-  }
-
-  /**
-   * Adds the standalone Nashorn engine to maven-antrun-plugin when a build script uses JavaScript.
-   *
-   * <p>The engine was removed from the JDK in Java 15; Maven 4 runs on Java 17 or newer.
-   */
-  static final class AntrunNashornRule extends PomRule {
-    private static final String ANTRUN = DEFAULT_PLUGIN_GROUP + ":maven-antrun-plugin";
-    private static final String NASHORN_VERSION = "15.7";
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "antrun-nashorn",
-          RuleKind.REQUIRED,
-          "Add org.openjdk.nashorn:nashorn-core to maven-antrun-plugin when it runs JavaScript",
-          "<script language=\"javascript\"> runs inside Maven's JVM. JDK 15 removed the built-in"
-              + " Nashorn engine, so on the JDK 17 that Maven 4 needs the build fails with 'Unable"
-              + " to create javax script engine'. The standalone Nashorn (Java 11+) registers"
-              + " itself and restores the previous behaviour.",
-          "https://github.com/apache/maven/issues/12988",
-          "mvnup NashornCompatibilityStrategy",
-          "https://openjdk.org/jeps/372");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      for (PluginDeclaration declaration : Poms.declarations(pom, ANTRUN)) {
-        Element plugin = declaration.element();
-        boolean javascript =
-            plugin
-                .descendants()
-                .filter(e -> e.name().equals("script"))
-                .anyMatch(e ->
-                    e.attribute("language")
-                        .map(a -> a.value().equalsIgnoreCase("javascript"))
-                        .orElse(false));
-        boolean hasEngine =
-            plugin
-                .descendants()
-                .anyMatch(e -> e.name().equals("artifactId") && e.text().equals("nashorn-core"));
-        if (javascript && !hasEngine) {
-          String message =
-              "Added org.openjdk.nashorn:nashorn-core:"
-                  + NASHORN_VERSION
-                  + " as dependency of maven-antrun-plugin";
-          findings.add(Finding.fix(pom, plugin, message));
+        private static String normalize(String xml) {
+            return xml.replaceAll("\\s+", " ").replaceAll("> <", "><").trim();
         }
-      }
     }
 
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element plugin = finding.element();
-      Snippet dependency =
-          Snippet.node(
-              "dependency",
-              Snippet.leaf("groupId", "org.openjdk.nashorn"),
-              Snippet.leaf("artifactId", "nashorn-core"),
-              Snippet.leaf("version", NASHORN_VERSION));
-      Optional<Element> dependencies = plugin.child("dependencies");
-      if (dependencies.isPresent()) {
-        return List.of(pom.appendChild(dependencies.get(), dependency));
-      }
-      Set<String> before = Set.of("groupId", "artifactId", "version", "extensions", "executions");
-      return List.of(
-          pom.insertChildAfter(plugin, before, Snippet.node("dependencies", dependency)));
+    /** Removes invalid combine.children / combine.self values that Maven 4 rejects. */
+    static final class CombineAttributesRule extends PerPomRule {
+        private static final Set<String> CHILDREN = Set.of("append", "merge");
+        private static final Set<String> SELF = Set.of("override", "merge", "remove");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "invalid-combine-attributes",
+                    "Remove invalid combine.children / combine.self attribute values",
+                    Category.REQUIRED,
+                    "Maven 4 validates plugin configuration merge attributes and fails on"
+                            + " unsupported values (combine.children: append|merge; combine.self:"
+                            + " override|merge|remove). Maven 3 ignored invalid values and used the"
+                            + " default (merge), so removing the attribute keeps the behaviour.",
+                    List.of(
+                            Src.VALIDATOR + " (validateXmlNode)",
+                            Src.MVNUP + "CompatibilityFixStrategy.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (XmlElement element : PomSections.allElements(pom)) {
+                check(element, "combine.children", CHILDREN, editor);
+                check(element, "combine.self", SELF, editor);
+            }
+        }
+
+        private static void check(
+                XmlElement element, String name, Set<String> valid, PomEditor editor) {
+            element.attribute(name)
+                    .filter(a -> !valid.contains(a.value()))
+                    .ifPresent(a -> {
+                        XmlEdit.removeAttribute(editor.edits(), element, a);
+                        editor.note(
+                                "removed invalid "
+                                        + name
+                                        + "=\""
+                                        + a.value()
+                                        + "\" from <"
+                                        + element.name()
+                                        + "> (line "
+                                        + element.document().lineOf(element.start())
+                                        + ")");
+                    });
+        }
     }
 
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().equals("plugin")
-          && difference.key().equals(ANTRUN)
-          && difference.after().contains("nashorn-core");
+    /** Rewrites ${pom.*} and unprefixed ${version}/${groupId}/${artifactId} to ${project.*}. */
+    static final class DeprecatedExpressionsRule extends PerPomRule {
+        private static final Pattern POM_PREFIX = Pattern.compile("\\$\\{pom\\.");
+        private static final Pattern UNPREFIXED =
+                Pattern.compile("\\$\\{(version|groupId|artifactId)}");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "deprecated-pom-expressions",
+                    "Replace ${pom.*} and unprefixed ${version}/${groupId}/${artifactId} with"
+                            + " ${project.*}",
+                    Category.REQUIRED,
+                    "Maven 4 only accepts the 'project.' prefix for model expressions"
+                        + " (DefaultModelInterpolator uses PROJECT_PREFIXES_4_0 = [project.]);"
+                        + " ${pom.*} is no longer resolved and the unprefixed forms are deprecated."
+                        + " The values are identical, so the effective POM does not change. Skipped"
+                        + " when a POM defines a property with the same name (it would shadow the"
+                        + " model value).",
+                    List.of(
+                            Src.INTERPOLATOR,
+                            Src.WHATS_NEW + "#Application_maintenance",
+                            Src.MVNUP + "CompatibilityFixStrategy.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            PropertyResolver props = state.poms().properties(pom);
+            boolean shadowed =
+                    props.raw("version").isPresent()
+                            || props.raw("groupId").isPresent()
+                            || props.raw("artifactId").isPresent();
+            ExpressionRewriter.rewriteLeaves(
+                    editor,
+                    raw -> {
+                        String result =
+                                POM_PREFIX
+                                        .matcher(raw)
+                                        .replaceAll(Matcher.quoteReplacement("${project."));
+                        return shadowed
+                                ? result
+                                : UNPREFIXED.matcher(result).replaceAll("\\${project.$1}");
+                    },
+                    "rewrote deprecated expression");
+        }
     }
-  }
 
-  /**
-   * Repairs {@code Automatic-Module-Name} manifest entries that are not legal Java module names.
-   */
-  static final class AutomaticModuleNameRule extends PomRule {
-    private static final Pattern LEGAL =
-        Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*");
+    /** Replaces removed directory properties by the Maven 4 session properties. */
+    static final class DirectoryExpressionsRule extends PerPomRule {
+        private static final Map<String, String> REPLACEMENTS =
+                Map.of(
+                        "${maven.multiModuleProjectDirectory}", "${session.rootDirectory}",
+                        "${multiModuleProjectDirectory}", "${session.rootDirectory}",
+                        "${session.executionRootDirectory}", "${session.topDirectory}",
+                        "${executionRootDirectory}", "${session.topDirectory}");
 
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "automatic-module-name",
-          RuleKind.REQUIRED,
-          "Replace dashes in Automatic-Module-Name manifest entries with dots",
-          "maven-archiver 3.3.0+ (used by the jar plugin version Maven 4 binds by default) fails"
-              + " the build on an Automatic-Module-Name that is not a legal module name. A name"
-              + " with a dash was never usable on the module path (the JDK rejects it), so no"
-              + " consumer can depend on the old value.",
-          "https://github.com/apache/maven/issues/12984",
-          "https://issues.apache.org/jira/browse/MSHARED-773",
-          "mvnup ModuleNameFixStrategy");
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "removed-directory-properties",
+                    "Replace removed directory properties with ${session.rootDirectory} /"
+                            + " ${session.topDirectory}",
+                    Category.REQUIRED,
+                    "The migration guide lists multiModuleProjectDirectory and"
+                        + " executionRootDirectory as deprecated or removed in Maven 4 and names"
+                        + " ${session.rootDirectory} (directory with .mvn or root=\"true\") and"
+                        + " ${session.topDirectory} (directory Maven was started in) as"
+                        + " replacements. The script also makes sure the root directory is marked"
+                        + " (.mvn or root=\"true\"), so ${session.rootDirectory} is defined.",
+                    List.of(
+                            Src.GUIDE + "#Replace_removed_directory_properties",
+                            Src.WHATS_NEW
+                                    + "#Declaring_the_root_directory_and_directory_properties"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            ExpressionRewriter.rewriteLeaves(
+                    editor,
+                    raw -> {
+                        String result = raw;
+                        for (Map.Entry<String, String> e : REPLACEMENTS.entrySet()) {
+                            result = result.replace(e.getKey(), e.getValue());
+                        }
+                        return result;
+                    },
+                    "replaced removed directory property");
+        }
     }
 
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      pom.root()
-          .descendants()
-          .filter(e -> e.name().equals("Automatic-Module-Name") && e.text().contains("-"))
-          .forEach(e -> {
-            String fixed = e.text().replace('-', '.');
-            if (e.text().contains("${")) {
-              findings.add(
-                  Finding.note(
-                      pom,
-                      e,
-                      "Automatic-Module-Name '"
-                          + e.text()
-                          + "' may expand to an illegal module name."));
-            } else if (LEGAL.matcher(fixed).matches()) {
-              findings.add(
-                  Finding.fix(pom, e, "Changed Automatic-Module-Name " + e.text() + " to " + fixed)
-                      .with("name", fixed));
+    /** Fixes a parent relativePath that points at a different POM (FATAL/WARNING in Maven 4). */
+    static final class ParentRelativePathRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "parent-relative-path",
+                    "Fix <relativePath> values that point at a POM other than the declared parent",
+                    Category.REQUIRED,
+                    "Maven 4 checks the POM found at the parent's relativePath: an explicit"
+                        + " relativePath pointing at a POM with other coordinates is FATAL, the"
+                        + " default '../pom.xml' pointing at another POM is a WARNING. Maven 3"
+                        + " silently fell back to the repository. The relativePath is corrected"
+                        + " when the declared parent exists elsewhere in the project, otherwise set"
+                        + " to <relativePath/> (resolve from the repository), which is exactly what"
+                        + " Maven 3 did.",
+                    List.of(
+                            Src.MODEL_BUILDER + " (mismatchRelativePathAndGA)",
+                            Src.MVNUP + "CompatibilityFixStrategy.java",
+                            Src.RELEASE_NOTES + " (#13202, MNG-5146)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            Optional<ParentRef> parent = pom.parent();
+            if (parent.isEmpty() || parent.get().artifactId().isEmpty()) {
+                return;
+            }
+            Optional<String> target = PomIndex.relativePathTarget(state, pom, parent.get());
+            if (target.isEmpty() || state.file(target.get()).isEmpty()) {
+                return;
+            }
+            Pom found = new Pom(target.get(), state.file(target.get()).get());
+            if (PomIndex.coordinatesMatch(parent.get(), found)) {
+                return;
+            }
+            String correct =
+                    findDeclaredParent(state, parent.get())
+                            .map(p -> ProjectPaths.relativize(pom.directory(), p))
+                            .orElse("");
+            XmlElement parentElement = pom.project().child("parent").orElseThrow();
+            Optional<XmlElement> relativePath = parentElement.child("relativePath");
+            String description =
+                    correct.isEmpty()
+                            ? "<relativePath/> (parent is resolved from the repository)"
+                            : "<relativePath>" + correct + "</relativePath>";
+            if (relativePath.isPresent() && editor.claim(relativePath.get())) {
+                editor.edits()
+                        .replace(
+                                relativePath.get().start(),
+                                relativePath.get().end(),
+                                correct.isEmpty()
+                                        ? "<relativePath/>"
+                                        : "<relativePath>"
+                                                + XmlText.escapeText(correct)
+                                                + "</relativePath>");
+            } else if (relativePath.isEmpty()) {
+                XmlEdit.insertChild(
+                        editor.edits(),
+                        parentElement,
+                        XmlSnippet.text("relativePath", correct),
+                        Position.last());
+            }
+            editor.note(
+                    "parent relativePath pointed at "
+                            + target.get()
+                            + " ("
+                            + found.artifactId().orElse("?")
+                            + "); set "
+                            + description);
+        }
+
+        private static Optional<String> findDeclaredParent(ProjectState state, ParentRef parent) {
+            for (String path : state.paths()) {
+                if (!("pom.xml".equals(path) || path.endsWith("/pom.xml"))
+                        || state.file(path).isEmpty()) {
+                    continue;
+                }
+                try {
+                    Pom candidate = new Pom(path, state.file(path).get());
+                    if (PomIndex.coordinatesMatch(parent, candidate)
+                            && candidate.artifactId().isPresent()) {
+                        return Optional.of(path);
+                    }
+                } catch (XmlParseException e) {
+                    // not a POM we can read (e.g. a test resource); ignore
+                }
+            }
+            return Optional.empty();
+        }
+    }
+
+    /** Upgrades http:// URLs of well-known public repositories to https://. */
+    static final class HttpRepositoriesRule extends PerPomRule {
+        private static final Map<String, String> WELL_KNOWN =
+                Map.of(
+                        "http://repo1.maven.org/maven2", "https://repo.maven.apache.org/maven2",
+                        "http://repo.maven.apache.org/maven2",
+                                "https://repo.maven.apache.org/maven2",
+                        "http://central.maven.org/maven2", "https://repo.maven.apache.org/maven2",
+                        "http://repository.apache.org/snapshots",
+                                "https://repository.apache.org/snapshots",
+                        "http://repository.apache.org/releases",
+                                "https://repository.apache.org/releases");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "https-repositories",
+                    "Use https:// for well-known public repositories",
+                    Category.REQUIRED,
+                    "Since Maven 3.8.1 (and in Maven 4) http:// repositories are blocked by the"
+                        + " default http blocker mirror. URLs of Maven Central and the Apache"
+                        + " repository are rewritten to their canonical https URL; other http://"
+                        + " repositories are reported, because their https endpoint is unknown.",
+                    List.of(
+                            Src.MVNUP + "RepositoryHttpsUpgradeStrategy.java",
+                            "https://maven.apache.org/docs/3.8.1/release-notes.html"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (XmlElement url : repositoryUrls(pom)) {
+                String value = url.text();
+                for (Map.Entry<String, String> e : WELL_KNOWN.entrySet()) {
+                    if (value.equals(e.getKey()) || value.startsWith(e.getKey() + "/")) {
+                        String replaced = e.getValue() + value.substring(e.getKey().length());
+                        editor.setText(
+                                url, replaced, "repository URL " + value + " -> " + replaced);
+                        editor.key(
+                                "repository:"
+                                        + url.parent().flatMap(r -> r.childText("id")).orElse("?"));
+                    }
+                }
+            }
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            for (Pom pom : state.poms().all()) {
+                for (XmlElement url : repositoryUrls(pom)) {
+                    if (url.text().startsWith("http://")) {
+                        findings.add(
+                                new Finding(
+                                        info().id(),
+                                        Severity.WARNING,
+                                        pom.path(),
+                                        "repository URL "
+                                                + url.text()
+                                                + " uses http://, which Maven blocks; switch it to"
+                                                + " https:// (or use a mirror in settings.xml)"));
+                    }
+                }
+            }
+            return findings;
+        }
+
+        /** Returns the url elements of all repositories, plugin repositories and deploy targets. */
+        static List<XmlElement> repositoryUrls(Pom pom) {
+            List<XmlElement> urls = new ArrayList<>();
+            for (XmlElement base : pom.modelBases()) {
+                for (String container : List.of("repositories", "pluginRepositories")) {
+                    base.child(container)
+                            .ifPresent(c ->
+                                    c.children().forEach(r -> r.child("url").ifPresent(urls::add)));
+                }
+                base.child("distributionManagement")
+                        .ifPresent(dm -> {
+                            dm.child("repository", "url").ifPresent(urls::add);
+                            dm.child("snapshotRepository", "url").ifPresent(urls::add);
+                        });
+            }
+            return urls;
+        }
+    }
+
+    /** Upgrades the POM model to 4.1.0 (namespace, schema location, modelVersion). */
+    static final class ModelVersionRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "model-version-4.1.0",
+                    "Upgrade POMs to model version 4.1.0",
+                    Category.MODERNIZATION,
+                    "Model 4.1.0 is required for the Maven 4 features applied below (subprojects,"
+                        + " parent and dependency inference, subproject discovery, the root"
+                        + " attribute). Maven 4 still publishes a 4.0.0 consumer POM, so consumers"
+                        + " of the artifacts are unaffected; only building from source needs Maven"
+                        + " 4.",
+                    List.of(
+                            Src.WHATS_NEW + "#Model_version_4.1.0",
+                            Src.GUIDE + "#Use_POM_model_version_4.1.0",
+                            Src.MVNUP + "ModelUpgradeStrategy.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            String current = pom.modelVersion();
+            if (pom.isModel410()) {
+                return;
+            }
+            if (!"4.0.0".equals(current)) {
+                editor.note("unknown model version " + current + " left unchanged");
+                return;
+            }
+            XmlElement project = pom.project();
+            XmlEdit.setAttribute(editor.edits(), project, "xmlns", Target.POM_NAMESPACE_410);
+            project.attribute("xsi:schemaLocation")
+                    .ifPresent(a ->
+                            XmlEdit.setAttribute(
+                                    editor.edits(),
+                                    project,
+                                    "xsi:schemaLocation",
+                                    Target.POM_SCHEMA_LOCATION_410));
+            project.child("modelVersion")
+                    .ifPresent(mv -> {
+                        editor.claim(mv);
+                        XmlEdit.setText(editor.edits(), mv, Target.MODEL_VERSION_410);
+                    });
+            editor.note(
+                    "model version 4.0.0 -> 4.1.0 (namespace"
+                            + (project.attribute("xsi:schemaLocation").isPresent()
+                                    ? ", schema location"
+                                    : "")
+                            + ", modelVersion)");
+        }
+    }
+
+    /** Renames modules/module to subprojects/subproject (model 4.1.0). */
+    static final class SubprojectsRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "modules-to-subprojects",
+                    "Rename <modules>/<module> to <subprojects>/<subproject>",
+                    Category.MODERNIZATION,
+                    "<modules> is deprecated in model 4.1.0 (Maven 4 warns 'deprecated modules"
+                        + " element, use subprojects instead' for the project-level element);"
+                        + " <subprojects> has the same meaning. <modules> inside profiles is"
+                        + " deliberately kept: Maven 4.0.0-rc-7 removes only project-level"
+                        + " subprojects from the consumer POM, so a profile-level <subprojects> (a"
+                        + " 4.1.0-only element) makes the consumer POM of a pom-packaged parent"
+                        + " un-downgradable and install/deploy fail (verified with 4.0.0-rc-7).",
+                    List.of(
+                            Src.GUIDE + "#Use_.3Csubprojects.3E_instead_of_.3Cmodules.3E",
+                            Src.VALIDATOR,
+                            Src.MVNUP + "ModelUpgradeStrategy.java",
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-core/src/main/java/org/apache/maven/internal/transformation/impl/DefaultConsumerPomBuilder.java"
+                                + " (transformPom)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            XmlElement project = pom.project();
+            Optional<XmlElement> modules = project.child("modules");
+            if (!pom.isModel410() || modules.isEmpty()) {
+                return;
+            }
+            if (project.child("subprojects").isPresent()) {
+                editor.note(
+                        "both <modules> and <subprojects> in the project; left for a manual merge");
+                return;
+            }
+            XmlEdit.rename(editor.edits(), modules.get(), "subprojects");
+            for (XmlElement module : modules.get().children("module")) {
+                XmlEdit.rename(editor.edits(), module, "subproject");
+            }
+            editor.note(
+                    "renamed <modules> to <subprojects> ("
+                            + modules.get().children("module").size()
+                            + " entries)");
+        }
+    }
+
+    /** Replaces the deprecated pre-/post- phase names with before:/after: phases. */
+    static final class LifecyclePhasesRule extends PerPomRule {
+        private static final Map<String, String> PHASES =
+                Map.of(
+                        "pre-clean", "before:clean",
+                        "post-clean", "after:clean",
+                        "pre-integration-test", "before:integration-test",
+                        "post-integration-test", "after:integration-test",
+                        "pre-site", "before:site",
+                        "post-site", "after:site");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "lifecycle-phase-aliases",
+                    "Bind executions to before:/after: phases instead of pre-/post- phases",
+                    Category.REQUIRED,
+                    "Maven 4 replaces the pre-* and post-* phases by before:<phase> and"
+                        + " after:<phase>; the old names are only deprecated aliases. Note the"
+                        + " documented behaviour change that also applies to the aliases: Maven 4"
+                        + " always runs after:clean when 'clean' is requested (Maven 3 ran"
+                        + " post-clean only on request).",
+                    List.of(
+                            Src.GUIDE
+                                    + "#Replace_plugin_bindings_to_pre-_and_post-_lifecycle_phase",
+                            Src.WHATS_NEW + "#Before-_and_after-phases.2C_ordering_of_executions",
+                            Src.MVNUP + "ModelUpgradeStrategy.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (PluginRef plugin : pom.plugins()) {
+                List<XmlElement> executions =
+                        plugin.element()
+                                .child("executions")
+                                .map(e -> e.children("execution"))
+                                .orElse(List.of());
+                for (XmlElement execution : executions) {
+                    Optional<XmlElement> phase = execution.child("phase");
+                    String replacement = phase.map(p -> PHASES.get(p.text())).orElse(null);
+                    if (replacement != null) {
+                        String id = execution.childText("id").orElse("default");
+                        editor.setText(
+                                phase.get(),
+                                replacement,
+                                plugin.artifactId()
+                                        + " execution "
+                                        + id
+                                        + ": phase "
+                                        + phase.get().text()
+                                        + " -> "
+                                        + replacement);
+                        editor.key("plugin:" + plugin.key());
+                    }
+                }
+            }
+        }
+    }
+
+    /** Removes a child's groupId/version that merely repeat the parent's. */
+    static final class RedundantCoordinatesRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "redundant-child-coordinates",
+                    "Remove a POM's own groupId/version when they equal the parent's",
+                    Category.CLEANUP,
+                    "groupId and version are inherited from <parent>; repeating identical values is"
+                            + " redundant in every model version. Only exact textual matches are"
+                            + " removed, so the effective coordinates stay the same.",
+                    List.of(
+                            Src.MVNUP + "InferenceStrategy.java (trimParentElementLimited)",
+                            "https://maven.apache.org/pom.html#Inheritance"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            Optional<ParentRef> parent = pom.parent();
+            if (parent.isEmpty()) {
+                return;
+            }
+            removeIfEqual(pom, "groupId", parent.get().groupId(), editor);
+            removeIfEqual(pom, "version", parent.get().version(), editor);
+        }
+
+        private static void removeIfEqual(
+                Pom pom, String name, Optional<String> parentValue, PomEditor editor) {
+            pom.project()
+                    .child(name)
+                    .ifPresent(own -> {
+                        if (parentValue.isPresent() && parentValue.get().equals(own.text())) {
+                            editor.remove(
+                                    own,
+                                    "removed <"
+                                            + name
+                                            + ">"
+                                            + own.text()
+                                            + "</"
+                                            + name
+                                            + "> (inherited from the parent)");
+                        }
+                    });
+        }
+    }
+
+    /** Uses Maven 4 parent inference: local parents are referenced without coordinates. */
+    static final class ParentInferenceRule extends PerPomRule {
+        private static final Set<String> DEFAULT_PATHS =
+                Set.of("..", "../", "../pom.xml", "./../pom.xml");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "parent-inference",
+                    "Reference local parents without coordinates (<parent/>)",
+                    Category.MODERNIZATION,
+                    "With model 4.1.0 Maven infers groupId, artifactId and version of a parent"
+                        + " found via relativePath ('<parent/>' defaults to '..'). Applied only"
+                        + " when the relativePath really resolves to that project POM and its"
+                        + " version matches. For parents outside the project an explicit, non-empty"
+                        + " relativePath together with coordinates triggers the 4.1.0 warning 'only"
+                        + " specify relativePath or groupId/artifactId'; it is replaced by"
+                        + " <relativePath/> when it does not point at a project POM.",
+                    List.of(
+                            Src.WHATS_NEW + "#Parent_inference",
+                            Src.GUIDE + "#Automatic_versioning_in_multi_subprojects_setups",
+                            Src.VALIDATOR,
+                            Src.MVNUP + "InferenceStrategy.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            if (!pom.isModel410() || pom.parent().isEmpty()) {
+                return;
+            }
+            XmlElement parent = pom.project().child("parent").orElseThrow();
+            Optional<Pom> local = state.poms().localParent(pom);
+            if (local.isPresent()) {
+                inferLocal(state, local.get(), parent, editor);
             } else {
-              findings.add(
-                  Finding.note(
-                      pom,
-                      e,
-                      "Automatic-Module-Name '" + e.text() + "' is not a legal module name."));
+                dropUselessRelativePath(state, pom, parent, editor);
             }
-          });
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.setText(finding.element(), finding.value("name")));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.after().contains("Automatic-Module-Name")
-          || difference.before().contains("Automatic-Module-Name");
-    }
-  }
-
-  /**
-   * Raises compiler levels that the minimum build JDK can no longer compile.
-   *
-   * <p>The compilation target is otherwise left exactly as it is.
-   */
-  static final class CompilerLevelRule implements Rule {
-    private static final String COMPILER = DEFAULT_PLUGIN_GROUP + ":maven-compiler-plugin";
-    private static final Set<String> SETTINGS =
-        Set.of("source", "target", "release", "testSource", "testTarget", "testRelease");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "compiler-level",
-          RuleKind.REQUIRED,
-          "Raise source/target/release levels the minimum build JDK cannot compile any more",
-          "Maven 4 runs on JDK 17 or newer, and javac dropped level 6 in JDK 12 and level 7 in JDK"
-              + " 20 (JEP 182). A level below what the minimum build JDK supports makes compilation"
-              + " fail, so it is raised to the lowest level that JDK still supports. Every other"
-              + " level stays untouched.",
-          "https://openjdk.org/jeps/182",
-          "https://maven.apache.org/whatsnewinmaven4.html (Required Java version)",
-          "Maven 4.0.0-rc-7 JdkSourceLevelSupport");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      int jdk = JavaRequirement.of(project).minimum();
-      int lowest = JavaRequirement.lowestCompilerLevel(jdk);
-      List<Finding> findings = new ArrayList<>();
-      Set<String> seen = new HashSet<>();
-      for (Pom pom : project.poms()) {
-        for (Element setting : settings(pom)) {
-          Optional<Poms.ValueSite> site = Poms.valueSite(project, pom, setting);
-          OptionalInt level =
-              site.map(s -> Versions.javaFeature(s.value())).orElse(OptionalInt.empty());
-          if (level.isEmpty()
-              || !seen.add(site.get().pom().path() + "@" + site.get().element().start())) {
-            continue;
-          }
-          if (level.getAsInt() < lowest) {
-            String value =
-                site.get().value().startsWith("1.") ? "1." + lowest : Integer.toString(lowest);
-            String message =
-                "Raised compiler level <"
-                    + setting.name()
-                    + "> from "
-                    + site.get().value()
-                    + " to "
-                    + value
-                    + ": JDK "
-                    + jdk
-                    + " cannot compile for anything lower";
-            findings.add(
-                Finding.fix(site.get().pom(), site.get().element(), message).with("level", value));
-          } else if (level.getAsInt() < 8) {
-            String message =
-                "Compiler level "
-                    + site.get().value()
-                    + " is only supported up to JDK 19. It was kept because the"
-                    + " minimum build JDK "
-                    + jdk
-                    + " still compiles it; building with JDK 20+ needs level 8.";
-            findings.add(Finding.note(site.get().pom(), site.get().element(), message));
-          }
         }
-      }
-      return findings;
-    }
 
-    private static List<Element> settings(Pom pom) {
-      List<Element> result = new ArrayList<>();
-      for (Element base : pom.modelBases()) {
-        for (Element property : base.child("properties").map(Element::elements).orElse(List.of())) {
-          if (property.name().startsWith("maven.compiler.")
-              && SETTINGS.contains(property.name().substring(15))) {
-            result.add(property);
-          }
+        private void inferLocal(
+                ProjectState state, Pom localParent, XmlElement parent, PomEditor editor) {
+            Optional<String> declaredVersion = parent.childText("version");
+            Optional<String> actualVersion = state.poms().version(localParent);
+            if (declaredVersion.isPresent() && !declaredVersion.equals(actualVersion)) {
+                return;
+            }
+            List<XmlElement> removable = new ArrayList<>();
+            for (String name : List.of("groupId", "artifactId", "version")) {
+                parent.child(name).ifPresent(removable::add);
+            }
+            parent.child("relativePath")
+                    .filter(rp -> DEFAULT_PATHS.contains(rp.text()))
+                    .ifPresent(removable::add);
+            if (removable.isEmpty()) {
+                return;
+            }
+            if (removable.size() == parent.children().size()
+                    && XmlText.decodeContent(stripChildren(parent)).isBlank()
+                    && !stripChildren(parent).contains("<!--")) {
+                if (editor.claim(parent)) {
+                    editor.edits().replace(parent.start(), parent.end(), "<parent/>");
+                    editor.note(
+                            "parent "
+                                    + localParent.path()
+                                    + " is inferred: replaced the parent declaration by <parent/>");
+                }
+                return;
+            }
+            for (XmlElement element : removable) {
+                editor.remove(
+                        element,
+                        "removed parent <"
+                                + element.name()
+                                + "> (inferred from "
+                                + localParent.path()
+                                + ")");
+            }
         }
-      }
-      for (PluginDeclaration declaration : Poms.declarations(pom, COMPILER)) {
-        for (Element configuration : Poms.configurations(declaration.element())) {
-          configuration.elements().stream()
-              .filter(e -> SETTINGS.contains(e.name()))
-              .forEach(result::add);
+
+        private static String stripChildren(XmlElement element) {
+            String text = element.document().text();
+            StringBuilder sb = new StringBuilder();
+            int cursor = element.startTagEnd();
+            for (XmlElement child : element.children()) {
+                sb.append(text, cursor, child.start());
+                cursor = child.end();
+            }
+            sb.append(text, cursor, element.contentEnd());
+            return sb.toString();
         }
-      }
-      return result;
-    }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      Pom pom = project.pom(finding.file()).orElseThrow();
-      return List.of(pom.setText(finding.element(), finding.value("level")));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().equals("plugin") && difference.key().equals(COMPILER);
-    }
-  }
-
-  /**
-   * Removes JVM options that JDK 17 refuses to start with.
-   *
-   * <p>Verified with Temurin 17.0.21: each option below ends with "Unrecognized VM option ... Could
-   * not create the Java Virtual Machine" (or, for endorsed dirs, a fatal error).
-   */
-  static final class RemovedJvmOptionsRule implements Rule {
-    private static final String JVM_CONFIG = ".mvn/jvm.config";
-    private static final String TOOLCHAINS = DEFAULT_PLUGIN_GROUP + ":maven-toolchains-plugin";
-    private static final String VALUE = "[^\\s<\"']+";
-    private static final Pattern REMOVED =
-        Pattern.compile(
-            "(?<![\\w.-])("
-                + String.join(
-                    "|",
-                    "-XX:(?:Max)?PermSize=" + VALUE,
-                    "-XX:[+-]UseConcMarkSweepGC",
-                    "-XX:[+-]?CMS\\w+(?:=" + VALUE + ")?",
-                    "-XX:[+-]UseParNewGC",
-                    "-XX:[+-]AggressiveOpts",
-                    "-Djava\\.endorsed\\.dirs=" + VALUE)
-                + ")[ \\t]*");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "removed-jvm-options",
-          RuleKind.REQUIRED,
-          "Remove JVM options that no longer exist in JDK 17 from .mvn/jvm.config and POMs",
-          "Maven 4 needs JDK 17. On JDK 17 the JVM does not start with -XX:MaxPermSize,"
-              + " -XX:PermSize, the CMS collector flags, -XX:+UseParNewGC, -XX:+AggressiveOpts or"
-              + " -Djava.endorsed.dirs. In .mvn/jvm.config that stops Maven itself; in a POM"
-              + " (surefire argLine and similar) it stops the forked JVM. The options had no effect"
-              + " (PermSize since Java 8) or select a collector that no longer exists, so removing"
-              + " them does not change results.",
-          "https://openjdk.org/jeps/363",
-          "https://openjdk.org/jeps/122",
-          "Experiment with Temurin 17.0.21");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      project
-          .file(JVM_CONFIG)
-          .ifPresent(f -> scan(f.path(), f.text(), 0, f.text().length(), findings));
-      boolean toolchains =
-          project.poms().stream().anyMatch(p -> !Poms.declarations(p, TOOLCHAINS).isEmpty());
-      for (Pom pom : project.poms()) {
-        List<Finding> inPom = new ArrayList<>();
-        pom.root()
-            .descendants()
-            .flatMap(e -> e.children().stream())
-            .filter(Text.class::isInstance)
-            .forEach(t -> scan(pom.path(), pom.document().text(), t.start(), t.end(), inPom));
-        for (Finding finding : inPom) {
-          String note =
-              finding.message().replace("Removed", "Found")
-                  + "; the project uses toolchains, so check which JDK runs it";
-          findings.add(toolchains ? Finding.noteAt(finding.file(), finding.line(), note) : finding);
+        private void dropUselessRelativePath(
+                ProjectState state, Pom pom, XmlElement parent, PomEditor editor) {
+            Optional<XmlElement> relativePath = parent.child("relativePath");
+            if (relativePath.isEmpty()
+                    || relativePath.get().text().isEmpty()
+                    || parent.child("artifactId").isEmpty()) {
+                return;
+            }
+            Optional<String> target =
+                    PomIndex.relativePathTarget(state, pom, pom.parent().orElseThrow());
+            if (target.isPresent() && state.exists(target.get())) {
+                return;
+            }
+            if (editor.claim(relativePath.get())) {
+                editor.edits()
+                        .replace(
+                                relativePath.get().start(),
+                                relativePath.get().end(),
+                                "<relativePath/>");
+                editor.note(
+                        "relativePath '"
+                                + relativePath.get().text()
+                                + "' points at no POM; replaced by <relativePath/> (external"
+                                + " parent)");
+            }
         }
-      }
-      return findings;
     }
 
-    private static void scan(String file, String text, int start, int end, List<Finding> findings) {
-      Matcher matcher = REMOVED.matcher(text).region(start, end);
-      while (matcher.find()) {
-        boolean last =
-            matcher.end() == end
-                || text.charAt(matcher.end()) == '\n'
-                || text.charAt(matcher.end()) == '\r';
-        int from = matcher.start();
-        while (last
-            && from > start
-            && (text.charAt(from - 1) == ' ' || text.charAt(from - 1) == '\t')) {
-          from--;
+    /** Removes versions of dependencies on other projects of the same reactor (inferred). */
+    static final class ReactorDependencyVersionsRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "reactor-dependency-versions",
+                    "Omit the version of dependencies on projects of the same build",
+                    Category.MODERNIZATION,
+                    "With model 4.1.0 Maven infers the version of a dependency on another project"
+                        + " of the reactor (DefaultModelBuilder.inferDependencies) and writes it"
+                        + " into the consumer POM. Applied to the project's <dependencies> and"
+                        + " <dependencyManagement> only, because Maven does not infer versions"
+                        + " inside profiles or plugin dependencies; only when the declared version"
+                        + " equals the target project's version. The groupId is kept, as in the"
+                        + " official example.",
+                    List.of(
+                            Src.WHATS_NEW + "#Automatic_versioning_.28POM_inference.29",
+                            Src.GUIDE + "#Automatic_versioning_in_multi_subprojects_setups",
+                            Src.MODEL_BUILDER + " (transformFileToRaw, inferDependencies)"));
         }
-        String message = "Removed JVM option " + matcher.group(1) + " (not accepted by JDK 17)";
-        findings.add(
-            Poms.textFinding(
-                file, Poms.lineAt(text, matcher.start()), message, from, matcher.end(), ""));
-      }
-    }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      return Poms.textEdit(finding);
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return REMOVED.matcher(difference.before()).find();
-    }
-  }
-
-  /**
-   * Updates {@code .mvn/maven.config} and {@code .mvn/jvm.config} for the Maven 4 command line.
-   *
-   * <p>The option lists come from comparing {@code mvn --help} of Maven 3.9.16 and 4.0.0-rc-7.
-   */
-  static final class MavenConfigRule implements Rule {
-    private static final List<String> FILES = List.of(".mvn/maven.config", ".mvn/jvm.config");
-    private static final Set<String> REMOVED =
-        Set.of(
-            "-cpu",
-            "--check-plugin-updates",
-            "-npr",
-            "--no-plugin-registry",
-            "-npu",
-            "--no-plugin-updates",
-            "-up",
-            "--update-plugins",
-            "-llr",
-            "--legacy-local-repository");
-    private static final Map<String, String> RENAMED =
-        Map.of(
-            "-gs", "-is",
-            "--global-settings", "--install-settings",
-            "-gt", "-it",
-            "--global-toolchains", "--install-toolchains");
-    private static final Map<String, String> REPLACED_TEXT =
-        Map.of(
-            "-Dorg.slf4j.simpleLogger.",
-            "-Dmaven.logger.",
-            "org.apache.maven.cli.transfer.Slf4jMavenTransferListener",
-            "org.apache.maven.cling.transfer.Slf4jMavenTransferListener");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "maven-config-options",
-          RuleKind.REQUIRED,
-          "Update command line options and logger properties in .mvn/maven.config and"
-              + " .mvn/jvm.config",
-          "Maven 4 no longer knows -cpu, -npr, -npu, -up (no-ops since Maven 3) and -llr, and fails"
-              + " on unknown options. -gs/-gt are deprecated in favour of -is/-it (same meaning)."
-              + " Logger settings moved from org.slf4j.simpleLogger.* to maven.logger.*, and the"
-              + " transfer listener class moved to the org.apache.maven.cling package, so the"
-              + " common 'hide download progress' setting silently stops working unless the name is"
-              + " updated.",
-          "mvn --help of Maven 3.9.16 and 4.0.0-rc-7 (compared)",
-          "https://issues.apache.org/jira/browse/MNG-8503",
-          "Maven 4.0.0-rc-7 CommonsCliOptions, MavenBaseLogger, Constants.MAVEN_LOGGER_PREFIX");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      for (String path : FILES) {
-        Optional<TextFile> file = project.file(path);
-        if (file.isEmpty()) {
-          continue;
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            if (!pom.isModel410()) {
+                return;
+            }
+            PomIndex index = state.poms();
+            PropertyResolver props = index.properties(pom);
+            List<XmlElement> containers = new ArrayList<>();
+            pom.project().child("dependencies").ifPresent(containers::add);
+            pom.project().child("dependencyManagement", "dependencies").ifPresent(containers::add);
+            for (XmlElement container : containers) {
+                for (XmlElement dependency : container.children("dependency")) {
+                    Optional<XmlElement> version = dependency.child("version");
+                    Optional<Pom> target = ReactorDeps.target(index, props, dependency);
+                    if (version.isEmpty() || target.isEmpty() || target.get().equals(pom)) {
+                        continue;
+                    }
+                    String declared = props.resolve(version.get().text());
+                    String actual =
+                            index.properties(target.get())
+                                    .resolve(index.version(target.get()).orElse(""));
+                    if (declared.equals(actual) && !declared.contains("${")) {
+                        editor.remove(
+                                version.get(),
+                                "dependency on "
+                                        + target.get().artifactId().orElse("?")
+                                        + ": version "
+                                        + version.get().text()
+                                        + " is inferred from the reactor");
+                    }
+                }
+            }
         }
-        String text = file.get().text();
-        Matcher line = Pattern.compile("[^\\r\\n]*(\\r?\\n|$)").matcher(text);
-        boolean isMavenConfig = path.endsWith("maven.config");
-        while (line.find() && line.end() > line.start()) {
-          String content = line.group().stripTrailing();
-          Optional<String> rewritten = rewrite(content.trim(), isMavenConfig);
-          if (rewritten.isPresent()) {
-            int number = Poms.lineAt(text, line.start());
-            findings.add(
-                lineFinding(path, line.start(), line.end(), content, rewritten.get(), number));
-          }
+    }
+
+    /** Helpers for dependencies that point at reactor projects. */
+    static final class ReactorDeps {
+        private ReactorDeps() {}
+
+        /**
+         * Returns the reactor project a dependency refers to (groupId resolved; jar-like types).
+         */
+        static Optional<Pom> target(PomIndex index, PropertyResolver props, XmlElement dependency) {
+            Optional<String> artifactId = dependency.childText("artifactId");
+            Optional<String> groupId = dependency.childText("groupId").map(props::resolve);
+            if (artifactId.isEmpty()
+                    || groupId.isEmpty()
+                    || "import".equals(dependency.childText("scope").orElse(""))) {
+                return Optional.empty();
+            }
+            return index.byKey(groupId.get(), props.resolve(artifactId.get()));
         }
-      }
-      return findings;
     }
 
-    private static Finding lineFinding(
-        String path, int start, int end, String content, String rewritten, int index) {
-      if (rewritten.isEmpty()) {
-        String message = "Removed option " + content.trim() + " (not supported by Maven 4)";
-        return Poms.textFinding(path, index, message, start, end, "");
-      }
-      int contentEnd = start + content.length();
-      int contentStart = contentEnd - content.stripLeading().length();
-      String message = "Changed '" + content.trim() + "' to '" + rewritten + "'";
-      return Poms.textFinding(path, index, message, contentStart, contentEnd, rewritten);
-    }
-
-    private static Optional<String> rewrite(String line, boolean mavenConfig) {
-      if (mavenConfig && REMOVED.contains(line)) {
-        return Optional.of("");
-      }
-      String result = line;
-      if (mavenConfig) {
-        for (Map.Entry<String, String> renamed : RENAMED.entrySet()) {
-          String option = renamed.getKey();
-          boolean matches =
-              result.equals(option)
-                  || result.startsWith(option + " ")
-                  || result.startsWith(option + "=");
-          if (matches) {
-            result = renamed.getValue() + result.substring(option.length());
-          }
+    /** Removes dependencyManagement entries that only pin the version of reactor projects. */
+    static final class ManagedReactorDependenciesRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "managed-reactor-dependencies",
+                    "Remove dependencyManagement entries that only pin versions of the build's own"
+                            + " projects",
+                    Category.CLEANUP,
+                    "With model 4.1.0 a dependency on a reactor project gets its version inferred,"
+                        + " so a management entry that contains nothing but"
+                        + " groupId/artifactId/version (equal to the project's version) is"
+                        + " redundant. Kept for BOM-like POMs (packaging bom, imported POMs, or"
+                        + " pom-packaged POMs that are neither parent nor aggregator) and when any"
+                        + " project declares that dependency without version inside a profile or as"
+                        + " a plugin dependency, where Maven does not infer versions.",
+                    List.of(
+                            Src.MVNUP + "InferenceStrategy.java (applyDependencyInference)",
+                            Src.MODEL_BUILDER + " (inferDependencies)",
+                            Src.WHATS_NEW + "#Automatic_versioning_.28POM_inference.29"));
         }
-      }
-      for (Map.Entry<String, String> replaced : REPLACED_TEXT.entrySet()) {
-        result = result.replace(replaced.getKey(), replaced.getValue());
-      }
-      return result.equals(line) ? Optional.empty() : Optional.of(result);
-    }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      return Poms.textEdit(finding);
-    }
-  }
-
-  /** Points the Maven Wrapper at the target Maven version. */
-  static final class WrapperRule implements Rule {
-    private static final String SUFFIX = ".mvn/wrapper/maven-wrapper.properties";
-    private static final Pattern URL =
-        Pattern.compile(
-            "(?m)^(distributionUrl\\s*[=:]\\s*.*?/apache-maven/)([^/\\r\\n]+)"
-                + "(/apache-maven-)([^/\\r\\n]+?)(-bin\\.(?:zip|tar\\.gz))[ \\t]*$");
-    private static final Pattern ANY_URL =
-        Pattern.compile("(?m)^distributionUrl\\s*[=:]\\s*(\\S+)");
-    private static final Pattern CHECKSUM =
-        Pattern.compile("(?m)^(distributionSha256Sum\\s*[=:]\\s*)([0-9a-fA-F]+)[ \\t]*$");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "wrapper-distribution",
-          RuleKind.REQUIRED,
-          "Set the Maven Wrapper distributionUrl (and checksum) to Maven " + TARGET_MAVEN_VERSION,
-          "The wrapper decides which Maven builds the project. Only the version inside the URL is"
-              + " replaced, so a company mirror stays in place. The mvnw scripts and wrapper jar"
-              + " are left alone: experiments showed that every wrapper generation (Takari 0.5.6,"
-              + " 3.1.0, 3.2.0, 3.3.4; jar and script-only types) starts Maven 4.0.0-rc-7 once the"
-              + " URL is changed.",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Install and use Maven"
-              + " 4)",
-          "https://maven.apache.org/tools/wrapper/",
-          "Experiments with wrapper 0.5.6, 3.1.0, 3.2.0 and 3.3.4 against Maven 4.0.0-rc-7");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      for (TextFile file : project.files().values()) {
-        if (!file.path().endsWith(SUFFIX)) {
-          continue;
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            EditSet set = new EditSet();
+            for (Pom pom : index.all()) {
+                Optional<XmlElement> container =
+                        pom.project().child("dependencyManagement", "dependencies");
+                if (container.isPresent() && pom.isModel410() && !isBomLike(index, pom)) {
+                    removeRedundant(index, pom, container.get(), set.of(pom));
+                }
+            }
+            return set.changes(info().title());
         }
-        String text = file.text();
-        Matcher url = URL.matcher(text);
-        if (!url.find()) {
-          Matcher any = ANY_URL.matcher(text);
-          if (any.find() && !any.group(1).contains(TARGET_MAVEN_VERSION)) {
-            String message =
-                "distributionUrl "
-                    + any.group(1)
-                    + " is not a standard apache-maven URL; point it at Maven "
-                    + TARGET_MAVEN_VERSION
-                    + " by hand.";
-            findings.add(Finding.noteAt(file.path(), Poms.lineAt(text, any.start()), message));
-          }
-          continue;
+
+        private static void removeRedundant(
+                PomIndex index, Pom pom, XmlElement container, PomEditor editor) {
+            PropertyResolver props = index.properties(pom);
+            List<XmlElement> removable = new ArrayList<>();
+            for (XmlElement dependency : container.children("dependency")) {
+                if (isPlainReactorPin(index, props, dependency)
+                        && !usedWithoutVersionWhereNotInferred(index, dependency, props)) {
+                    removable.add(dependency);
+                }
+            }
+            if (!removable.isEmpty() && removable.size() == container.children().size()) {
+                PomSections.removeWithEmptyContainers(
+                        editor,
+                        container,
+                        "removed dependencyManagement that only managed reactor projects");
+            } else {
+                for (XmlElement dependency : removable) {
+                    editor.remove(
+                            dependency,
+                            "removed managed version of reactor project "
+                                    + dependency.childText("artifactId").orElse("?"));
+                }
+            }
+            for (XmlElement dependency : removable) {
+                editor.key(
+                        "managed:"
+                                + props.resolve(dependency.childText("groupId").orElse(""))
+                                + ":"
+                                + dependency.childText("artifactId").orElse(""));
+            }
         }
-        if (!url.group(2).equals(TARGET_MAVEN_VERSION)
-            || !url.group(4).equals(TARGET_MAVEN_VERSION)) {
-          String replacement =
-              url.group(1)
-                  + TARGET_MAVEN_VERSION
-                  + url.group(3)
-                  + TARGET_MAVEN_VERSION
-                  + url.group(5);
-          String message =
-              "Changed wrapper distribution from Maven "
-                  + url.group(4)
-                  + " to "
-                  + TARGET_MAVEN_VERSION;
-          findings.add(
-              Poms.textFinding(
-                  file.path(),
-                  Poms.lineAt(text, url.start()),
-                  message,
-                  url.start(),
-                  url.end(),
-                  replacement));
+
+        private static boolean isPlainReactorPin(
+                PomIndex index, PropertyResolver props, XmlElement dependency) {
+            Set<String> names =
+                    dependency.children().stream()
+                            .map(XmlElement::name)
+                            .collect(Collectors.toSet());
+            if (!Set.of("groupId", "artifactId", "version").equals(names)
+                    && !Set.of("groupId", "artifactId").equals(names)) {
+                return false;
+            }
+            Optional<Pom> target = ReactorDeps.target(index, props, dependency);
+            if (target.isEmpty()) {
+                return false;
+            }
+            if (dependency.child("version").isEmpty()) {
+                return true;
+            }
+            String declared = props.resolve(dependency.childText("version").orElse(""));
+            String actual =
+                    index.properties(target.get()).resolve(index.version(target.get()).orElse(""));
+            return declared.equals(actual) && !declared.contains("${");
         }
-        String expected = TARGET_DISTRIBUTION_SHA256.get(url.group(5));
-        Matcher checksum = CHECKSUM.matcher(text);
-        if (checksum.find() && !checksum.group(2).equalsIgnoreCase(expected)) {
-          String message =
-              "Updated distributionSha256Sum for the Maven "
-                  + TARGET_MAVEN_VERSION
-                  + " distribution";
-          findings.add(
-              Poms.textFinding(
-                  file.path(),
-                  Poms.lineAt(text, checksum.start()),
-                  message,
-                  checksum.start(2),
-                  checksum.end(2),
-                  expected));
-        }
-      }
-      return findings;
-    }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      return Poms.textEdit(finding);
-    }
-  }
-
-  /**
-   * Upgrades POMs from model version 4.0.0 to 4.1.0.
-   *
-   * <p>This is the gate for all Maven 4 only POM features; the modernisation rules after it only
-   * act on POMs that are already 4.1.0.
-   */
-  static final class ModelVersionRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "model-version",
-          RuleKind.MODERNIZATION,
-          "Upgrade the POM to model version 4.1.0 (namespace, schema location, no <modelVersion>)",
-          "Model 4.1.0 is required for subprojects, the root attribute, inference, <sources> and"
-              + " bom packaging. Maven 4 derives the model version from the namespace, so"
-              + " <modelVersion> is removed; a POM without namespace gets one, because Maven 4"
-              + " rejects model 4.1.0 without it. Consumers are not affected: Maven 4 publishes a"
-              + " 4.0.0 consumer POM.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Model version 4.1.0)",
-          "https://maven.apache.org/xsd/maven-4.1.0.xsd",
-          "mvnup ModelUpgradeStrategy and InferenceStrategy.applyModelVersionInference",
-          "Maven 4.0.0-rc-7 DefaultModelBuilder (model version from namespace)");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      if (pom.modelVersion().equals(LEGACY_MODEL_VERSION)) {
-        findings.add(
-            Finding.fix(
-                pom, pom.root(), "Upgraded POM model version 4.0.0 to " + TARGET_MODEL_VERSION));
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element root = pom.root();
-      List<Change> changes = new ArrayList<>();
-      changes.add(pom.setAttribute(root, "xmlns", POM_NAMESPACE_PREFIX + TARGET_MODEL_VERSION));
-      root.attribute("xsi:schemaLocation")
-          .ifPresent(a ->
-              changes.add(pom.setAttribute(root, "xsi:schemaLocation", TARGET_SCHEMA_LOCATION)));
-      root.child("modelVersion").ifPresent(v -> changes.add(pom.remove(v)));
-      return changes;
-    }
-  }
-
-  /** Marks the POM in the project directory as the root of the build. */
-  static final class RootAttributeRule implements Rule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "root-attribute",
-          RuleKind.MODERNIZATION,
-          "Add root=\"true\" to the root POM (or to each independent root if there are several)",
-          "Maven 4 needs to know the root directory (for ${project.rootDirectory}, for loading the"
-              + " whole reactor when building a subproject, and it warns when it cannot find it)."
-              + " The root attribute of model 4.1.0 declares it in the POM itself instead of"
-              + " relying on a .mvn directory. Verified: with the attribute and no .mvn directory,"
-              + " Maven 4.0.0-rc-7 prints no root directory warning.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Declaring the root directory)",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Define project's root"
-              + " directory)",
-          "Experiment with Maven 4.0.0-rc-7");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      for (Pom pom : roots(project)) {
-        boolean pending = pom.modelVersion().equals(LEGACY_MODEL_VERSION);
-        if (!pending && pom.root().attribute("root").isEmpty()) {
-          findings.add(check(project, pom));
-        }
-      }
-      return findings;
-    }
-
-    /**
-     * Returns the POMs that sit at the top of a directory tree of the project: the POM in the
-     * project directory, or, if there is none, every POM without another POM above it that is not
-     * aggregated by another POM.
-     */
-    private static List<Pom> roots(Project project) {
-      if (project.rootPom().isPresent()) {
-        return List.of(project.rootPom().get());
-      }
-      return project.poms().stream()
-          .filter(p -> project.reactorRoot(p) == p)
-          .filter(p -> project.poms().stream().noneMatch(o -> o != p && isBelow(p, o)))
-          .toList();
-    }
-
-    private static boolean isBelow(Pom pom, Pom other) {
-      return other.directory().isEmpty() || pom.directory().startsWith(other.directory() + "/");
-    }
-
-    private static Finding check(Project project, Pom pom) {
-      if (project.parentOf(pom).kind() == ParentKind.OUTSIDE) {
-        String message =
-            "The parent POM lies in a directory above the project directory, so this POM is not the"
-                + " root of the build. Add root=\"true\" to the real root POM (or keep a .mvn"
-                + " directory there).";
-        return Finding.note(pom, pom.root(), message);
-      }
-      List<Pom> related = new ArrayList<>(project.modulesOf(pom));
-      related.addAll(project.childrenOf(pom));
-      project.parentOf(pom).pom().filter(p -> p.origin() == Origin.PROJECT).ifPresent(related::add);
-      if (related.stream().anyMatch(r -> r != pom && !isBelow(r, pom))) {
-        String message =
-            "This build spans sibling directories, so no single POM directory is its root. Create"
-                + " an (empty) .mvn directory in the common parent directory to mark the root for"
-                + " Maven 4.";
-        return Finding.note(pom, pom.root(), message);
-      }
-      return Finding.fix(pom, pom.root(), "Added root=\"true\" to the root POM");
-    }
-
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      Pom pom = project.pom(finding.file()).orElseThrow();
-      return List.of(pom.setAttribute(pom.root(), "root", "true"));
-    }
-  }
-
-  /** Renames {@code <modules>} to {@code <subprojects>}. */
-  static final class SubprojectsRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "subprojects",
-          RuleKind.MODERNIZATION,
-          "Rename <modules>/<module> to <subprojects>/<subproject>",
-          "Model 4.1.0 deprecates <modules> (Maven 4 warns: 'deprecated modules element, use"
-              + " subprojects instead'). The new elements have the same content and meaning, also"
-              + " inside profiles.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Modules are now subprojects)",
-          "Maven 4.0.0-rc-7 DefaultModelValidator",
-          "mvnup ModelUpgradeStrategy.convertModulesToSubprojects");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      if (pom.modelVersion().equals(LEGACY_MODEL_VERSION)) {
-        return;
-      }
-      for (Element base : pom.modelBases()) {
-        base.child("modules")
-            .ifPresent(
-                m -> findings.add(Finding.fix(pom, m, "Renamed <modules> to <subprojects>")));
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element modules = finding.element();
-      List<Change> changes = new ArrayList<>(pom.rename(modules, "subprojects"));
-      modules.elements("module").forEach(m -> changes.addAll(pom.rename(m, "subproject")));
-      return changes;
-    }
-  }
-
-  /** Replaces the deprecated {@code pre-*} / {@code post-*} phase aliases. */
-  static final class LifecyclePhasesRule extends PomRule {
-    private static final Map<String, String> PHASES =
-        Map.of(
-            "pre-clean", "before:clean",
-            "post-clean", "after:clean",
-            "pre-integration-test", "before:integration-test",
-            "post-integration-test", "after:integration-test",
-            "pre-site", "before:site",
-            "post-site", "after:site");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "lifecycle-phases",
-          RuleKind.MODERNIZATION,
-          "Bind executions to before:/after: phases instead of the deprecated pre-/post- aliases",
-          "In Maven 4 every phase has before: and after: phases; pre-clean, post-clean,"
-              + " pre-integration-test, post-integration-test, pre-site and post-site only remain"
-              + " as deprecated aliases of them. The alias and its replacement are the same phase,"
-              + " so the build plan does not change. (Maven 4 itself runs after:<phase> whenever"
-              + " <phase> runs; that is a Maven 4 behaviour change, not one of this rule.)",
-          "https://maven.apache.org/whatsnewinmaven4.html (Before- and after-phases)",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Replace plugin"
-              + " bindings)",
-          "mvnup ModelUpgradeStrategy.upgradeDeprecatedPhases");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      for (PluginDeclaration declaration : pom.plugins()) {
-        for (Element execution :
-            declaration
-                .element()
-                .child("executions")
-                .map(e -> e.elements("execution"))
-                .orElse(List.of())) {
-          Optional<Element> phase = execution.child("phase");
-          String replacement = phase.map(p -> PHASES.get(p.text())).orElse(null);
-          if (replacement != null) {
-            String message = "Changed phase " + phase.get().text() + " to " + replacement;
-            findings.add(Finding.fix(pom, phase.get(), message).with("phase", replacement));
-          }
-        }
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.setText(finding.element(), finding.value("phase")));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.category().equals("plugin")
-          && PHASES.values().stream().anyMatch(p -> difference.after().contains("phase=" + p));
-    }
-  }
-
-  /**
-   * Converts {@code <sourceDirectory>}, {@code <testSourceDirectory>}, {@code <resources>} and
-   * {@code <testResources>} into the {@code <sources>} element of model 4.1.0.
-   *
-   * <p>The conversion is only done where it provably keeps the build identical. Experiments with
-   * Maven 4.0.0-rc-7 showed two traps: {@code <sources>} of parent and child are merged (legacy
-   * {@code <resources>} of a child replace the parent's), and declaring any resource in {@code
-   * <sources>} switches off the legacy resources of that scope, including the default directory.
-   * Therefore a POM is converted only if no other POM in its inheritance line configures sources,
-   * and every legacy entry is carried over, the default directories included.
-   */
-  static final class SourceRootsRule extends PomRule {
-    private static final List<String> LEGACY =
-        List.of("sourceDirectory", "testSourceDirectory", "resources", "testResources");
-    private static final Set<String> RESOURCE_CHILDREN =
-        Set.of("directory", "filtering", "includes", "excludes", "targetPath");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "source-roots",
-          RuleKind.MODERNIZATION,
-          "Declare source and resource directories with <sources> instead of the deprecated"
-              + " elements",
-          "Model 4.1.0 deprecates sourceDirectory, testSourceDirectory, resources and testResources"
-              + " in favour of <sources>. Maven 4 core translates <sources> into the source roots"
-              + " and resources that Maven 3 style plugins read, so the compiler and resources"
-              + " plugins behave as before. targetVersion is deliberately not used: only"
-              + " maven-compiler-plugin 4.x reads it (see REPORT.md).",
-          "https://maven.apache.org/whatsnewinmaven4.html (New way to declare source directories)",
-          "https://issues.apache.org/jira/browse/MNG-8395",
-          "Maven 4.0.0-rc-7 DefaultProjectBuilder and SourceHandlingContext",
-          "Experiments with Maven 4.0.0-rc-7 (inheritance and default directories)");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      List<Element> legacy = legacy(pom);
-      if (legacy.isEmpty() || pom.modelVersion().equals(LEGACY_MODEL_VERSION)) {
-        return;
-      }
-      Optional<String> obstacle = obstacle(project, pom);
-      if (obstacle.isPresent()) {
-        String message =
-            "Kept <"
-                + legacy.get(0).name()
-                + "> and related elements instead of converting to <sources>: "
-                + obstacle.get();
-        findings.add(Finding.note(pom, legacy.get(0), message));
-      } else {
-        findings.add(
-            Finding.fix(
-                pom, legacy.get(0), "Converted source and resource directories to <sources>"));
-      }
-    }
-
-    private static List<Element> legacy(Pom pom) {
-      Optional<Element> build = pom.root().child("build");
-      return LEGACY.stream()
-          .map(n -> build.flatMap(b -> b.child(n)))
-          .flatMap(Optional::stream)
-          .toList();
-    }
-
-    private static boolean configuresSources(Pom pom) {
-      boolean inProfile =
-          pom.profiles().stream()
-              .anyMatch(p ->
-                  p.find("build", "resources").isPresent()
-                      || p.find("build", "testResources").isPresent());
-      return !legacy(pom).isEmpty() || inProfile || pom.root().find("build", "sources").isPresent();
-    }
-
-    private static Optional<String> obstacle(Project project, Pom pom) {
-      if (pom.root().find("build", "sources").isPresent()
-          || pom.profiles().stream()
-              .anyMatch(p ->
-                  p.find("build", "resources").isPresent()
-                      || p.find("build", "testResources").isPresent())) {
-        return Optional.of("the POM mixes them with <sources> or with profile resources.");
-      }
-      if (!project.ancestryKnown(pom)) {
-        return Optional.of(
-            "the parent POM could not be read, so inherited source settings are unknown.");
-      }
-      boolean relatives =
-          Stream.concat(project.ancestors(pom).stream(), project.descendantsOf(pom).stream())
-              .anyMatch(SourceRootsRule::configuresSources);
-      if (relatives) {
-        return Optional.of(
-            "a parent or child POM also configures sources, and <sources> are merged across POMs"
-                + " where the old elements replaced each other.");
-      }
-      for (Element resource : resources(pom)) {
-        boolean plain =
-            resource.elements().stream().allMatch(e -> RESOURCE_CHILDREN.contains(e.name()));
-        String filtering = resource.childText("filtering").orElse("false");
-        if (!plain || !(filtering.equals("true") || filtering.equals("false"))) {
-          return Optional.of("a resource uses settings that have no <source> equivalent.");
-        }
-      }
-      return Optional.empty();
-    }
-
-    private static List<Element> resources(Pom pom) {
-      List<Element> result = new ArrayList<>();
-      pom.root().find("build", "resources").ifPresent(r -> result.addAll(r.elements("resource")));
-      pom.root()
-          .find("build", "testResources")
-          .ifPresent(r -> result.addAll(r.elements("testResource")));
-      return result;
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      List<Element> legacy = legacy(pom);
-      List<Snippet> sources = new ArrayList<>();
-      for (Element element : legacy) {
-        switch (element.name()) {
-          case "sourceDirectory" ->
-              sources.add(Snippet.node("source", Snippet.leaf("directory", element.text())));
-          case "testSourceDirectory" ->
-              sources.add(
-                  Snippet.node(
-                      "source",
-                      Snippet.leaf("scope", "test"),
-                      Snippet.leaf("directory", element.text())));
-          case "resources" ->
-              element.elements("resource").forEach(r -> sources.add(resource(r, false)));
-          default -> element.elements("testResource").forEach(r -> sources.add(resource(r, true)));
-        }
-      }
-      List<Change> changes = new ArrayList<>();
-      changes.add(pom.replace(legacy.get(0), Snippet.node("sources", sources)));
-      legacy.stream().skip(1).forEach(e -> changes.add(pom.remove(e)));
-      return changes;
-    }
-
-    private static Snippet resource(Element resource, boolean test) {
-      List<Snippet> parts = new ArrayList<>();
-      if (test) {
-        parts.add(Snippet.leaf("scope", "test"));
-      }
-      parts.add(Snippet.leaf("lang", "resources"));
-      String fallback = test ? "src/test/resources" : "src/main/resources";
-      parts.add(
-          Snippet.leaf(
-              "directory",
-              resource.childText("directory").filter(d -> !d.isEmpty()).orElse(fallback)));
-      if (resource.childText("filtering").orElse("").equals("true")) {
-        parts.add(Snippet.leaf("stringFiltering", "true"));
-      }
-      for (String list : List.of("includes", "excludes")) {
-        String item = list.substring(0, list.length() - 1);
-        List<Snippet> patterns =
-            resource.child(list).map(l -> l.elements(item)).orElse(List.of()).stream()
-                .map(p -> Snippet.leaf(item, p.text()))
-                .toList();
-        if (!patterns.isEmpty()) {
-          parts.add(Snippet.node(list, patterns));
-        }
-      }
-      resource
-          .childText("targetPath")
-          .filter(t -> !t.isEmpty())
-          .ifPresent(t -> parts.add(Snippet.leaf("targetPath", t)));
-      return Snippet.node("source", parts);
-    }
-  }
-
-  /** Removes {@code <groupId>} and {@code <version>} that only repeat the parent's values. */
-  static final class RedundantCoordinatesRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "redundant-child-coordinates",
-          RuleKind.CLEANUP,
-          "Remove a project's groupId/version when they repeat the parent's",
-          "A project inherits groupId and version from its parent; repeating the same literal value"
-              + " has no effect and has to be kept in sync by hand. Only textually identical values"
-              + " are removed.",
-          "https://maven.apache.org/pom.html#Inheritance",
-          "mvnup InferenceStrategy.trimParentElementLimited");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Optional<Element> parent = pom.parentElement();
-      for (String name : List.of("groupId", "version")) {
-        Optional<Element> own = pom.root().child(name);
-        Optional<String> inherited =
-            parent.flatMap(p -> p.childText(name)).filter(v -> !v.isEmpty());
-        if (own.isPresent() && inherited.isPresent() && own.get().text().equals(inherited.get())) {
-          findings.add(
-              Finding.fix(pom, own.get(), "Removed <" + name + "> (same as the parent's)"));
-        }
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.remove(finding.element()));
-    }
-  }
-
-  /**
-   * Removes the version of dependencies on other subprojects of the same build.
-   *
-   * <p>Maven 4 fills in the missing version from the reactor ({@code
-   * DefaultModelBuilder.inferDependencyVersion}) and writes the concrete version into the consumer
-   * POM. The lookup uses the raw groupId and artifactId, and only covers the project's own {@code
-   * <dependencies>} and {@code <dependencyManagement>}, so the rule is limited to exactly that.
-   */
-  static final class DependencyVersionInferenceRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "dependency-version-inference",
-          RuleKind.MODERNIZATION,
-          "Remove the version of dependencies on subprojects of the same build",
-          "With model 4.1.0 Maven infers the version of a dependency that is built in the same"
-              + " reactor. The version is removed only if it currently evaluates to exactly the"
-              + " version Maven will infer, so the resolved dependency is the same. groupId is kept"
-              + " on purpose (see REPORT.md).",
-          "https://maven.apache.org/whatsnewinmaven4.html (Automatic versioning)",
-          "Maven 4.0.0-rc-7 DefaultModelBuilder.transformFileToRaw / inferDependencyVersion",
-          "Experiment with Maven 4.0.0-rc-7 (consumer POM contains the inferred version)");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      if (pom.modelVersion().equals(LEGACY_MODEL_VERSION)) {
-        return;
-      }
-      List<Element> lists = new ArrayList<>();
-      pom.root().child("dependencies").ifPresent(lists::add);
-      pom.root().find("dependencyManagement", "dependencies").ifPresent(lists::add);
-      for (Element list : lists) {
-        for (Element dependency : list.elements("dependency")) {
-          Optional<Element> version = dependency.child("version");
-          if (version.isPresent() && inferable(project, pom, dependency, version.get().text())) {
+        private static boolean usedWithoutVersionWhereNotInferred(
+                PomIndex index, XmlElement managed, PropertyResolver props) {
             String key =
-                dependency.childText("groupId").orElse("")
-                    + ":"
-                    + dependency.childText("artifactId").orElse("");
-            findings.add(
-                Finding.fix(
-                    pom,
-                    version.get(),
-                    "Removed version of " + key + " (inferred from the subproject)"));
-          }
-        }
-      }
-    }
-
-    private static boolean inferable(
-        Project project, Pom pom, Element dependency, String declared) {
-      String groupId = dependency.childText("groupId").orElse("");
-      String artifactId = dependency.childText("artifactId").orElse("");
-      boolean imported = dependency.childText("scope").orElse("").equals("import");
-      if (groupId.isEmpty() || groupId.contains("${") || artifactId.contains("${") || imported) {
-        return false;
-      }
-      Optional<Pom> target = project.pomFor(groupId, artifactId);
-      if (target.isEmpty()
-          || target.get() == pom
-          || project.reactorRoot(target.get()) != project.reactorRoot(pom)) {
-        return false;
-      }
-      Optional<String> inferred = project.version(target.get());
-      if (inferred.isEmpty()) {
-        return false;
-      }
-      if (declared.equals(inferred.get())) {
-        return true;
-      }
-      Optional<String> now = project.interpolate(pom, declared);
-      return now.isPresent() && now.equals(project.interpolate(pom, inferred.get()));
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.remove(finding.element()));
-    }
-  }
-
-  /**
-   * Shortens {@code <parent>} to what Maven 4 cannot infer.
-   *
-   * <p>Maven 4 reads groupId, artifactId and version of the parent from the POM at {@code
-   * relativePath} (default {@code ..}) when they are missing ({@code DefaultModelBuilder}, "parent
-   * inference"). The rule therefore requires that the file at that path is the parent.
-   */
-  static final class ParentInferenceRule extends PomRule {
-    private static final Set<String> COORDINATES = Set.of("groupId", "artifactId", "version");
-    private static final Set<String> DEFAULT_PATHS = Set.of("..", "../", "../pom.xml");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "parent-inference",
-          RuleKind.MODERNIZATION,
-          "Remove parent coordinates that Maven 4 infers from the parent POM on disk",
-          "For a parent inside the project, Maven 4 takes groupId, artifactId and version from the"
-              + " POM at relativePath, so the hard-coded parent version no longer has to be updated"
-              + " in every subproject. Parents from a repository keep their full coordinates.",
-          "https://maven.apache.org/whatsnewinmaven4.html (Parent inference)",
-          "https://issues.apache.org/jira/browse/MNG-624",
-          "Maven 4.0.0-rc-7 DefaultModelBuilder (doReadFileModel)",
-          "Experiment with Maven 4.0.0-rc-7 (<parent/> builds and yields a complete consumer POM)");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Optional<Element> parent = pom.parentElement();
-      ParentLink link = project.parentOf(pom);
-      boolean inferable = link.kind() == ParentKind.IN_PROJECT && link.viaRelativePath();
-      if (parent.isEmpty() || !inferable || pom.modelVersion().equals(LEGACY_MODEL_VERSION)) {
-        return;
-      }
-      if (!removable(parent.get()).isEmpty()) {
-        findings.add(
-            Finding.fix(
-                pom,
-                parent.get(),
-                "Removed parent coordinates (inferred from the parent POM on disk)"));
-      }
-    }
-
-    private static List<Element> removable(Element parent) {
-      return parent.elements().stream()
-          .filter(e ->
-              COORDINATES.contains(e.name())
-                  || (e.name().equals("relativePath") && DEFAULT_PATHS.contains(e.text())))
-          .toList();
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      Element parent = finding.element();
-      List<Element> removable = removable(parent);
-      boolean nothingLeft =
-          parent.children().stream()
-              .allMatch(n -> removable.contains(n) || (n instanceof Text t && t.value().isBlank()));
-      if (nothingLeft) {
-        return List.of(new Edit(pom.path(), parent.start(), parent.end(), "<parent/>"));
-      }
-      return removable.stream().<Change>map(pom::remove).toList();
-    }
-  }
-
-  /**
-   * Removes a {@code <subprojects>} list that Maven 4 would discover on its own.
-   *
-   * <p>Opt-in ({@code --enable subprojects-discovery}); see the rationale.
-   */
-  static final class SubprojectsDiscoveryRule extends PomRule {
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-              "subprojects-discovery",
-              RuleKind.MODERNIZATION,
-              "Remove a <subprojects> list that equals the subdirectories containing a POM"
-                  + " (opt-in)",
-              "Maven 4 discovers the subprojects of a pom-packaged project without a list. This is"
-                  + " off by default because it is not behaviour preserving in general: discovery"
-                  + " uses the file system's directory order (Files.list), so the reactor order of"
-                  + " unrelated subprojects can change between machines, and any directory with a"
-                  + " pom.xml that is added later silently joins the build.",
-              "https://maven.apache.org/whatsnewinmaven4.html (Subprojects discovery)",
-              "Maven 4.0.0-rc-7 DefaultModelBuilder (subprojects discovery)",
-              "mvnup InferenceStrategy.applySubprojectsInference")
-          .optIn();
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Optional<Element> list = pom.root().child("subprojects");
-      boolean profileModules =
-          pom.moduleEntries().size() != list.map(l -> l.elements("subproject").size()).orElse(0);
-      if (list.isEmpty() || profileModules || !pom.packaging().equals("pom")) {
-        return;
-      }
-      Set<String> declared =
-          list.get().elements("subproject").stream().map(Element::text).collect(Collectors.toSet());
-      if (declared.equals(project.surroundings().subdirectoriesWithPom(pom.directory()))) {
-        findings.add(
-            Finding.fix(
-                pom, list.get(), "Removed <subprojects> (Maven 4 discovers the same subprojects)"));
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.remove(finding.element()));
-    }
-  }
-
-  /**
-   * Gives pure bill-of-materials POMs the {@code bom} packaging.
-   *
-   * <p>Verified with Maven 4.0.0-rc-7: the installed consumer POM of a {@code bom} project has
-   * packaging {@code pom}, no parent, and the managed dependencies with concrete versions.
-   */
-  static final class BomPackagingRule extends PomRule {
-    private static final Set<String> BOM_ELEMENTS =
-        Set.of(
-            "modelVersion",
-            "parent",
-            "groupId",
-            "artifactId",
-            "version",
-            "packaging",
-            "name",
-            "description",
-            "url",
-            "inceptionYear",
-            "organization",
-            "licenses",
-            "developers",
-            "contributors",
-            "mailingLists",
-            "scm",
-            "issueManagement",
-            "ciManagement",
-            "distributionManagement",
-            "properties",
-            "dependencyManagement");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "bom-packaging",
-          RuleKind.MODERNIZATION,
-          "Use <packaging>bom</packaging> for POMs that only manage dependency versions",
-          "Maven 4 has a dedicated packaging for BOMs and publishes a self-contained Maven 3"
-              + " compatible consumer POM for it. The rule is limited to POMs that are certainly"
-              + " nothing but a BOM: packaging pom, only dependencyManagement and descriptive"
-              + " elements, no BOM imports, not a parent or aggregator, and no dependencyManagement"
-              + " inherited from a parent (so the published content cannot change).",
-          "https://maven.apache.org/whatsnewinmaven4.html (New packaging type: bom)",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Using BOM packaging)",
-          "Experiment with Maven 4.0.0-rc-7 (installed consumer POM)");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      Optional<Element> packaging = pom.root().child("packaging");
-      if (packaging.isPresent()
-          && packaging.get().text().equals("pom")
-          && isPureBom(project, pom)) {
-        findings.add(
-            Finding.fix(
-                pom,
-                packaging.get(),
-                "Changed packaging pom to bom (the POM only manages dependencies)"));
-      }
-    }
-
-    private static boolean isPureBom(Project project, Pom pom) {
-      List<Element> managed =
-          pom.root()
-              .find("dependencyManagement", "dependencies")
-              .map(d -> d.elements("dependency"))
-              .orElse(List.of());
-      boolean onlyBomElements =
-          pom.root().elements().stream().allMatch(e -> BOM_ELEMENTS.contains(e.name()));
-      boolean imports =
-          managed.stream().anyMatch(d -> d.childText("scope").orElse("").equals("import"));
-      List<Pom> ancestors = project.ancestors(pom);
-      boolean cleanAncestry =
-          project.ancestryKnown(pom)
-              && ancestors.stream()
-                  .allMatch(a ->
-                      a.origin() == Origin.PROJECT
-                          && a.root().child("dependencyManagement").isEmpty());
-      return !pom.modelVersion().equals(LEGACY_MODEL_VERSION)
-          && !managed.isEmpty()
-          && onlyBomElements
-          && !imports
-          && cleanAncestry
-          && project.childrenOf(pom).isEmpty();
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of(pom.setText(finding.element(), "bom"));
-    }
-  }
-
-  /**
-   * Removes flatten-maven-plugin where it only resolves CI-friendly versions.
-   *
-   * <p>Maven 4 writes a consumer POM with resolved versions itself.
-   */
-  static final class FlattenPluginRule implements Rule {
-    private static final String FLATTEN = "org.codehaus.mojo:flatten-maven-plugin";
-    private static final String CI_FRIENDLY_MODE = "resolveCiFriendliesOnly";
-    private static final Set<String> NEUTRAL_SETTINGS = Set.of("flattenMode", "updatePomFile");
-    private static final Set<String> CONTAINERS = Set.of("plugins", "pluginManagement", "build");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "flatten-plugin",
-          RuleKind.CLEANUP,
-          "Remove flatten-maven-plugin when it is only used for CI-friendly versions",
-          "With Maven 3, ${revision}-style versions needed flatten-maven-plugin (flattenMode"
-              + " resolveCiFriendliesOnly) so that installed and deployed POMs contain real"
-              + " versions. Maven 4 resolves them in the consumer POM it generates. Other flatten"
-              + " modes change more than versions and are only reported.",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (CI-friendly variables"
-              + " without flatten-maven-plugin)",
-          "https://maven.apache.org/whatsnewinmaven4.html (Full support of CI-friendly variables,"
-              + " Consumer POM)",
-          "https://www.mojohaus.org/flatten-maven-plugin/flatten-mojo.html");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      Set<String> modes = new TreeSet<>();
-      boolean custom = false;
-      for (Pom pom : project.poms()) {
-        for (PluginDeclaration declaration : Poms.declarations(pom, FLATTEN)) {
-          for (Element configuration : Poms.configurations(declaration.element())) {
-            configuration.childText("flattenMode").ifPresent(modes::add);
-            custom |=
-                configuration.elements().stream()
-                    .anyMatch(e -> !NEUTRAL_SETTINGS.contains(e.name()));
-          }
-        }
-      }
-      boolean onlyCiFriendly = modes.equals(Set.of(CI_FRIENDLY_MODE)) && !custom;
-      for (Pom pom : project.poms()) {
-        for (PluginDeclaration declaration : Poms.declarations(pom, FLATTEN)) {
-          if (onlyCiFriendly) {
-            String message =
-                "Removed flatten-maven-plugin (Maven 4 resolves CI-friendly versions in the"
-                    + " consumer POM)";
-            findings.add(Finding.fix(pom, declaration.element(), message));
-          } else {
-            String message =
-                "flatten-maven-plugin is used with mode "
-                    + (modes.isEmpty() ? "(default)" : String.join("/", modes))
-                    + ". Maven 4 generates consumer POMs itself (-Dmaven.consumer.pom.flatten=true"
-                    + " flattens them); check whether the plugin is still needed.";
-            findings.add(Finding.note(pom, declaration.element(), message));
-          }
-        }
-      }
-      return findings;
-    }
-
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      Pom pom = project.pom(finding.file()).orElseThrow();
-      return List.of(Poms.removeWithEmptyContainers(pom, finding.element(), CONTAINERS));
-    }
-
-    @Override
-    public boolean explains(Difference difference) {
-      return difference.key().equals(FLATTEN);
-    }
-  }
-
-  /**
-   * Reports constructs that were warnings in Maven 3 and are errors in Maven 4, but that cannot be
-   * fixed without a decision by a human.
-   */
-  static final class StricterValidationRule extends PomRule {
-    private static final Set<String> BOOLEANS = Set.of("true", "false");
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "stricter-validation",
-          RuleKind.ADVISORY,
-          "Report Maven 3 warnings that Maven 4 turns into errors and that need a manual decision",
-          "Maven 4 validates with the strict level: duplicate profile ids, duplicate repository"
-              + " ids, the reserved repository id 'local', plugin versions RELEASE/LATEST and"
-              + " non-boolean values in boolean elements now fail the build. Which duplicate to"
-              + " keep, or which version to pin, cannot be decided automatically.",
-          "Maven 4.0.0-rc-7 DefaultModelValidator (checks with severity errOn30 / errOn31)",
-          "Experiment with Maven 4.0.0-rc-7 (repository id 'local')");
-    }
-
-    @Override
-    void detect(Project project, Pom pom, List<Finding> findings) {
-      duplicates(pom, pom.profiles(), "profile id", findings);
-      for (Element base : pom.modelBases()) {
-        for (String list : List.of("repositories", "pluginRepositories")) {
-          List<Element> repositories = base.child(list).map(Element::elements).orElse(List.of());
-          duplicates(pom, repositories, "repository id", findings);
-          repositories.stream()
-              .filter(r -> r.childText("id").orElse("").equals("local"))
-              .forEach(r ->
-                  findings.add(
-                      Finding.note(
-                          pom,
-                          r,
-                          "Repository id 'local' is reserved; Maven 4 fails on it. Rename the"
-                              + " repository.")));
-        }
-      }
-      for (PluginDeclaration declaration : pom.plugins()) {
-        String version = declaration.version().map(Element::text).orElse("");
-        if (version.equals("RELEASE") || version.equals("LATEST")) {
-          String message =
-              "Plugin "
-                  + declaration.key()
-                  + " uses version "
-                  + version
-                  + ", which Maven 4 rejects. Pin a version.";
-          findings.add(Finding.note(pom, declaration.element(), message));
-        }
-      }
-      pom.root()
-          .descendants()
-          .filter(
-              e -> Set.of("inherited", "extensions", "optional", "filtering").contains(e.name()))
-          .filter(e ->
-              e.elements().isEmpty() && !e.text().contains("${") && !BOOLEANS.contains(e.text()))
-          .filter(e ->
-              e.parent()
-                  .map(p -> !p.name().equals("build") && !p.name().equals("configuration"))
-                  .orElse(true))
-          .forEach(e ->
-              findings.add(
-                  Finding.note(
-                      pom,
-                      e,
-                      "<"
-                          + e.name()
-                          + "> must be true or false for Maven 4, found '"
-                          + e.text()
-                          + "'.")));
-    }
-
-    private static void duplicates(
-        Pom pom, List<Element> elements, String what, List<Finding> findings) {
-      Set<String> seen = new HashSet<>();
-      for (Element element : elements) {
-        String id = element.childText("id").orElse("");
-        if (!id.isEmpty() && !seen.add(id)) {
-          findings.add(
-              Finding.note(
-                  pom,
-                  element,
-                  "Duplicate "
-                      + what
-                      + " '"
-                      + id
-                      + "': Maven 4 fails on it. Remove or rename one."));
-        }
-      }
-    }
-
-    @Override
-    List<Change> fix(Project project, Pom pom, Finding finding) {
-      return List.of();
-    }
-  }
-
-  /**
-   * Reports version pins in files the script must not edit: CI workflows, Dockerfiles, tool version
-   * files.
-   */
-  static final class OutOfScopePinsRule implements Rule {
-    private static final Pattern MAVEN_3 =
-        Pattern.compile(
-            "(?i)(?:maven[-_ ]?version|maven[:=@"
-                + " \"'-]+v?|apache-maven-)\\s*[:=]?\\s*[\"']?(3(?:\\.\\d+){0,2})\\b");
-    private static final List<Pattern> JAVA =
-        List.of(
-            Pattern.compile("(?i)java-version\\s*:\\s*[\\[\"' ]*(?:1\\.)?(\\d+)"),
-            Pattern.compile(
-                "(?i)(?:eclipse-temurin|amazoncorretto|openjdk|temurin|zulu|jdk|jre)"
-                    + "[-:_]?(?:1\\.)?(\\d+)\\b"),
-            Pattern.compile("(?i)JAVA_VERSION\\s*[:= \"']+(?:1\\.)?(\\d+)"),
-            Pattern.compile("(?i)^java[= ]+(?:[a-z]+-)?(?:1\\.)?(\\d+)"));
-
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "out-of-scope-pins",
-          RuleKind.ADVISORY,
-          "Report Maven 3 and old Java versions pinned in CI files, Dockerfiles and tool version"
-              + " files",
-          "The script only edits POMs, .mvn and the wrapper. Other files that select the Maven or"
-              + " Java version (CI workflows, Dockerfiles, .sdkmanrc, .tool-versions,"
-              + " .java-version, Jenkinsfile) are read and every line that pins Maven 3 or a Java"
-              + " version below the minimum build JDK is reported.",
-          "https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (Upgrade build"
-              + " environment)");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      int jdk = JavaRequirement.of(project).minimum();
-      List<Finding> findings = new ArrayList<>();
-      for (Map.Entry<String, String> file : project.surroundings().contextFiles().entrySet()) {
-        int number = 0;
-        for (String line : file.getValue().lines().toList()) {
-          number++;
-          Matcher maven = MAVEN_3.matcher(line);
-          if (maven.find()) {
-            String message =
-                "Pins Maven "
-                    + maven.group(1)
-                    + "; the project now needs Maven "
-                    + TARGET_MAVEN_VERSION
-                    + ": "
-                    + line.trim();
-            findings.add(Finding.noteAt(file.getKey(), number, message));
-          }
-          for (Pattern pattern : JAVA) {
-            Matcher java = pattern.matcher(line);
-            if (java.find()
-                && Integer.parseInt(java.group(1)) < jdk
-                && Integer.parseInt(java.group(1)) >= 5) {
-              String message =
-                  "Pins Java "
-                      + java.group(1)
-                      + "; the build now needs JDK "
-                      + jdk
-                      + " or newer: "
-                      + line.trim();
-              findings.add(Finding.noteAt(file.getKey(), number, message));
-              break;
+                    props.resolve(managed.childText("groupId").orElse(""))
+                            + ":"
+                            + managed.childText("artifactId").orElse("");
+            for (Pom pom : index.all()) {
+                PropertyResolver p = index.properties(pom);
+                List<XmlElement> containers = new ArrayList<>();
+                pom.project()
+                        .child("profiles")
+                        .ifPresent(profiles ->
+                                profiles.children("profile")
+                                        .forEach(profile -> {
+                                            profile.child("dependencies")
+                                                    .ifPresent(containers::add);
+                                            profile.child("dependencyManagement", "dependencies")
+                                                    .ifPresent(containers::add);
+                                        }));
+                pom.plugins()
+                        .forEach(pl ->
+                                pl.element().child("dependencies").ifPresent(containers::add));
+                for (XmlElement container : containers) {
+                    for (XmlElement dep : container.children("dependency")) {
+                        String depKey =
+                                p.resolve(dep.childText("groupId").orElse(""))
+                                        + ":"
+                                        + dep.childText("artifactId").orElse("");
+                        if (depKey.equals(key) && dep.child("version").isEmpty()) {
+                            return true;
+                        }
+                    }
+                }
             }
-          }
+            return false;
         }
-      }
-      return findings;
+
+        /** Returns whether a POM serves as a BOM (its dependencyManagement is its purpose). */
+        static boolean isBomLike(PomIndex index, Pom pom) {
+            if ("bom".equals(pom.packaging())) {
+                return true;
+            }
+            Optional<String> key = index.key(pom);
+            boolean imported =
+                    key.isPresent()
+                            && index.all().stream()
+                                    .anyMatch(other -> imports(index, other, key.get()));
+            boolean parentOrAggregator =
+                    !index.localChildren(pom).isEmpty() || !pom.moduleEntries().isEmpty();
+            boolean plainPom = "pom".equals(pom.packaging()) && !parentOrAggregator;
+            return imported || plainPom;
+        }
+
+        /** Returns whether {@code pom} imports {@code groupId:artifactId} with scope import. */
+        private static boolean imports(PomIndex index, Pom pom, String key) {
+            PropertyResolver props = index.properties(pom);
+            for (XmlElement container : pom.dependencyContainers()) {
+                for (XmlElement d : container.children("dependency")) {
+                    String depKey =
+                            props.resolve(d.childText("groupId").orElse(""))
+                                    + ":"
+                                    + d.childText("artifactId").orElse("");
+                    if ("import".equals(d.childText("scope").orElse("")) && key.equals(depKey)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      return List.of();
+    /** Removes a {@code <subprojects>} list that Maven 4 discovers automatically. */
+    static final class SubprojectDiscoveryRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "subproject-discovery",
+                    "Remove <subprojects> lists that equal the automatically discovered"
+                            + " subprojects",
+                    Category.MODERNIZATION,
+                    "Maven 4 (model 4.1.0, packaging pom) discovers every direct subdirectory"
+                        + " containing a pom.xml when no <subprojects>/<modules> are declared. The"
+                        + " list is removed only when it names exactly those directories, no"
+                        + " profile declares subprojects, and discovery is not disabled in"
+                        + " .mvn/maven.config. The reactor order is still computed from the"
+                        + " dependencies.",
+                    List.of(
+                            Src.WHATS_NEW + "#Subprojects_discovery",
+                            Src.MODEL_BUILDER + " (subprojects discovery)",
+                            Src.MVNUP + "InferenceStrategy.java (applySubprojectsInference)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            Optional<XmlElement> subprojects = pom.project().child("subprojects");
+            if (subprojects.isEmpty() || !discoveryApplies(state, pom)) {
+                return;
+            }
+            Set<String> declared = new TreeSet<>();
+            for (XmlElement entry : subprojects.get().children("subproject")) {
+                declared.add(normalize(entry.text()));
+            }
+            Set<String> discovered =
+                    PomIndex.discoveredSubprojects(state, pom.directory()).keySet();
+            boolean simpleNames =
+                    declared.stream().noneMatch(n -> n.contains("/") || n.contains("$"));
+            if (!declared.isEmpty() && declared.equals(discovered) && simpleNames) {
+                editor.remove(
+                        subprojects.get(),
+                        "removed <subprojects> " + declared + " (discovered automatically)");
+            }
+        }
+
+        /**
+         * Returns whether Maven 4 would discover this POM's subprojects: model 4.1.0, packaging
+         * pom, no {@code <modules>}, none in profiles, discovery not disabled in maven.config.
+         */
+        private static boolean discoveryApplies(ProjectState state, Pom pom) {
+            boolean profileModules =
+                    pom.modelBases().stream()
+                            .skip(1)
+                            .anyMatch(b ->
+                                    b.child("modules").isPresent()
+                                            || b.child("subprojects").isPresent());
+            String switchValue =
+                    MavenConfig.userProperties(state).get("maven.project.discoverSubprojects");
+            return pom.isModel410()
+                    && "pom".equals(pom.packaging())
+                    && pom.project().child("modules").isEmpty()
+                    && !profileModules
+                    && !"false".equals(switchValue);
+        }
+
+        /** Normalises "./a/", "a/pom.xml" and "a\" to "a". */
+        private static String normalize(String entry) {
+            return entry.replace('\\', '/')
+                    .replaceAll("^\\./", "")
+                    .replaceAll("/pom\\.xml$", "")
+                    .replaceAll("/$", "");
+        }
+    }
+
+    /** Removes {@code <modelVersion>} where the 4.1.0 namespace already defines it. */
+    static final class ModelVersionElementRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "model-version-element",
+                    "Remove <modelVersion> when the 4.1.0 namespace defines it",
+                    Category.CLEANUP,
+                    "Maven 4 derives the model version from the POM namespace"
+                            + " (http://maven.apache.org/POM/4.1.0), so the element is redundant.",
+                    List.of(
+                            Src.MVNUP + "InferenceStrategy.java (applyModelVersionInference)",
+                            Src.MVNUP + "ModelVersionUtils.java"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            boolean namespace410 =
+                    pom.project()
+                            .attribute("xmlns")
+                            .map(a -> Target.POM_NAMESPACE_410.equals(a.value()))
+                            .orElse(false);
+            pom.project()
+                    .child("modelVersion")
+                    .filter(mv -> namespace410 && Target.MODEL_VERSION_410.equals(mv.text()))
+                    .ifPresent(mv ->
+                            editor.remove(
+                                    mv,
+                                    "removed <modelVersion>4.1.0</modelVersion> (implied by the"
+                                            + " namespace)"));
+        }
+    }
+
+    /**
+     * Removes elements Maven ignores: model-level {@code <reports>}, plugin-level {@code <goals>}.
+     */
+    static final class IgnoredElementsRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "ignored-elements",
+                    "Remove ignored elements: model-level <reports> and plugin-level <goals>",
+                    Category.CLEANUP,
+                    "The 4.1.0 model marks <reports> (directly under <project>/<profile>) as 'Now"
+                        + " ignored by Maven' and <plugin><goals> as 'Unused by Maven'. Removing"
+                        + " them changes nothing at build time.",
+                    List.of(Src.MDO + " (reports, Plugin.goals)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (XmlElement base : pom.modelBases()) {
+                base.child("reports")
+                        .ifPresent(r ->
+                                editor.remove(r, "removed ignored <reports> in " + base.path()));
+            }
+            for (PluginRef plugin : pom.plugins()) {
+                plugin.element()
+                        .child("goals")
+                        .ifPresent(g ->
+                                editor.remove(
+                                        g,
+                                        "removed unused plugin-level <goals> of "
+                                                + plugin.artifactId()));
+            }
+        }
+    }
+
+    /** Removes {@code <prerequisites>} from projects that are not Maven plugins. */
+    static final class PrerequisitesRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "prerequisites",
+                    "Remove <prerequisites> from projects that are not Maven plugins",
+                    Category.REQUIRED,
+                    "Maven 4 warns 'The project ... uses prerequisites which is only intended for"
+                        + " maven-plugin projects'; for other packagings the element has no effect."
+                        + " The required Maven version is enforced by the Maven Wrapper / Enforcer"
+                        + " instead.",
+                    List.of(
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-core/src/main/java/org/apache/maven/DefaultMaven.java"
+                                + " (validatePrerequisitesForNonMavenPluginProjects)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            if (!"maven-plugin".equals(pom.packaging())) {
+                pom.project()
+                        .child("prerequisites")
+                        .ifPresent(p ->
+                                editor.remove(
+                                        p,
+                                        "removed <prerequisites> (packaging "
+                                                + pom.packaging()
+                                                + ")"));
+            }
+        }
+    }
+
+    /** Marks the root POM with root="true" when there is no .mvn directory. */
+    static final class RootDirectoryRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "root-directory",
+                    "Mark the project root (root=\"true\") when there is no .mvn directory",
+                    Category.REQUIRED,
+                    "Without a .mvn directory or root=\"true\" Maven 4 warns 'Unable to find the"
+                        + " root directory' and ${project.rootDirectory}/${session.rootDirectory}"
+                        + " are undefined. The Maven Wrapper (added unless --no-wrapper) creates"
+                        + " .mvn; otherwise the 4.1.0 root attribute is set on the root POM.",
+                    List.of(
+                            Src.GUIDE + "#Define_project.27s_root_directory",
+                            Src.WHATS_NEW
+                                    + "#Declaring_the_root_directory_and_directory_properties"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            Pom root = state.poms().root();
+            if (state.directoryExists(".mvn")
+                    || !root.isModel410()
+                    || root.project().attribute("root").isPresent()) {
+                return List.of();
+            }
+            PomEditor editor = new PomEditor(root);
+            XmlEdit.setAttribute(editor.edits(), root.project(), "root", "true");
+            editor.note("added root=\"true\" to the root <project>");
+            return editor.toChange(info().title()).map(List::of).orElse(List.of());
+        }
+    }
+
+    // =============================================================================================
+    // 4c. RULES - plugins, compiler level, enforcer
+    // =============================================================================================
+
+    /**
+     * Raises plugin versions that fail with Maven 4 to the lowest working version, wherever the
+     * version is defined: a literal, a property in the project, or (for versions inherited from an
+     * external parent read from the local repository) an override in the topmost project POM.
+     */
+    static final class PluginVersionsRule implements Rule {
+        private static final String SHADE_RESOURCE_PACKAGE =
+                "org.apache.maven.plugins.shade.resource.";
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "plugin-minimum-versions",
+                    "Upgrade plugins whose version fails with Maven 4 to the lowest working"
+                            + " version",
+                    Category.REQUIRED,
+                    "Only plugins known to fail, warn or depend on removed Maven 3 APIs under Maven"
+                            + " 4 are changed, and only to the lowest version that works (mvnup's"
+                            + " curated minimum for 4.0.0-rc-7; see PluginCatalog.UPGRADES)."
+                            + " Property-based versions are updated where the property is defined."
+                            + " Versions inherited from an external parent are overridden in the"
+                            + " topmost project POM. maven-shade-plugin with custom resource"
+                            + " transformers and quarkus-maven-plugin with a Quarkus 2 platform are"
+                            + " reported instead.",
+                    List.of(
+                            Src.MVNUP + "PluginUpgradeStrategy.java",
+                            Src.GUIDE + "#Update_few_necessary_plugins_to_Maven_4_version"));
+        }
+
+        /** A planned version change at one definition site. */
+        private record Planned(ValueSite site, String version, String pluginKey, String reason) {}
+
+        /**
+         * An override for a plugin version inherited from an external parent.
+         *
+         * @param groupId plugin groupId
+         * @param artifactId plugin artifactId
+         * @param version version to pin
+         * @param buildPlugins true if the parent declares it in build/plugins (pluginManagement
+         *     cannot override an inherited build/plugins version), else pluginManagement
+         * @param origin the external parent that declares the old version
+         * @param reason why the old version fails
+         */
+        private record PluginOverride(
+                String groupId,
+                String artifactId,
+                String version,
+                boolean buildPlugins,
+                String origin,
+                String reason) {
+
+            String key() {
+                return groupId + ":" + artifactId;
+            }
+        }
+
+        /**
+         * Everything the rule decided for one state: version edits at definition sites (keyed by
+         * POM and element offset) and overrides per topmost POM. If two decisions hit the same
+         * site, the higher version wins.
+         */
+        private static final class Plan {
+            private final Map<String, Planned> edits = new LinkedHashMap<>();
+            private final Map<String, Map<String, PluginOverride>> overrides =
+                    new LinkedHashMap<>();
+
+            void edit(Planned p) {
+                String id = p.site().pom().path() + "@" + p.site().element().start();
+                edits.merge(id, p, (a, b) -> higher(a.version(), b.version()) ? a : b);
+            }
+
+            void override(Pom top, PluginOverride o) {
+                overrides
+                        .computeIfAbsent(top.path(), k -> new LinkedHashMap<>())
+                        .merge(o.key(), o, (a, b) -> higher(a.version(), b.version()) ? a : b);
+            }
+
+            private static boolean higher(String a, String b) {
+                return MavenVersion.parse(a).compareTo(MavenVersion.parse(b)) >= 0;
+            }
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            Plan plan = new Plan();
+            for (Pom pom : index.all()) {
+                planDeclared(index, pom, plan);
+                planInherited(index, pom, plan);
+            }
+            EditSet set = new EditSet();
+            for (Planned p : plan.edits.values()) {
+                PomEditor editor = set.of(p.site().pom());
+                String detail =
+                        p.pluginKey()
+                                + ": "
+                                + p.site().describe()
+                                + " "
+                                + p.site().element().text()
+                                + " -> "
+                                + p.version()
+                                + " ("
+                                + p.reason()
+                                + ")";
+                editor.setText(p.site().element(), p.version(), detail);
+                editor.key("plugin:" + p.pluginKey());
+                editor.key("pluginManagement:" + p.pluginKey());
+                p.site().property().ifPresent(prop -> editor.key("property:" + prop));
+            }
+            for (Map.Entry<String, Map<String, PluginOverride>> e : plan.overrides.entrySet()) {
+                addOverrides(index.get(e.getKey()).orElseThrow(), e.getValue().values(), set);
+            }
+            return set.changes(info().title());
+        }
+
+        /** Plans upgrades of versions declared in the POM itself (literal or property). */
+        private void planDeclared(PomIndex index, Pom pom, Plan plan) {
+            PropertyResolver props = index.properties(pom);
+            for (PluginRef plugin : pom.plugins()) {
+                Optional<PluginUpgrade> upgrade = PluginCatalog.upgradeFor(plugin.key());
+                if (upgrade.isEmpty()
+                        || plugin.versionElement().isEmpty()
+                        || isExempt(index, pom, plugin)) {
+                    continue;
+                }
+                String current = props.resolve(plugin.version().orElse(""));
+                Optional<String> target = upgrade.get().upgradeFor(current);
+                Optional<ValueSite> site =
+                        definitionSite(index, pom, plugin.versionElement().get());
+                if (target.isPresent() && site.isPresent()) {
+                    plan.edit(
+                            new Planned(
+                                    site.get(),
+                                    target.get(),
+                                    plugin.key(),
+                                    upgrade.get().reason()));
+                }
+            }
+        }
+
+        /**
+         * Returns where a plugin version is changed: its property definition, unless that property
+         * also versions a dependency (e.g. a Quarkus platform BOM). Then the plugin gets a literal
+         * version, so the dependencies keep their versions.
+         */
+        private static Optional<ValueSite> definitionSite(
+                PomIndex index, Pom pom, XmlElement versionElement) {
+            Optional<ValueSite> site = ValueSite.of(index, pom, versionElement);
+            boolean shared =
+                    site.flatMap(ValueSite::property)
+                            .map(p -> versionsDependencies(index, "${" + p + "}"))
+                            .orElse(false);
+            return shared
+                    ? Optional.of(new ValueSite(pom, versionElement, Optional.empty()))
+                    : site;
+        }
+
+        /** Returns whether any dependency version in the project uses the expression. */
+        private static boolean versionsDependencies(PomIndex index, String expression) {
+            for (Pom pom : index.all()) {
+                for (XmlElement container : pom.dependencyContainers()) {
+                    for (XmlElement dep : container.children("dependency")) {
+                        if (dep.childText("version")
+                                .map(v -> v.contains(expression))
+                                .orElse(false)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Plans upgrades of versions the POM inherits from external parents for plugins it uses
+         * (declared without version, bound by its packaging, or declared by the parent).
+         */
+        private void planInherited(PomIndex index, Pom pom, Plan plan) {
+            List<ExternalPom> external = index.externalChain(pom);
+            PropertyResolver props = index.properties(pom);
+            for (String key : usedPlugins(pom, external)) {
+                Optional<PluginUpgrade> upgrade = PluginCatalog.upgradeFor(key);
+                if (upgrade.isEmpty() || hasLocalVersion(index, pom, key)) {
+                    continue;
+                }
+                Optional<ExternalDeclaration> declared = nearestExternalDeclaration(external, key);
+                if (declared.isEmpty()) {
+                    continue;
+                }
+                String raw = declared.get().plugin().version().orElseThrow();
+                Optional<String> target = upgrade.get().upgradeFor(props.resolve(raw));
+                if (target.isPresent()) {
+                    planOverride(index, pom, declared.get(), target.get(), upgrade.get(), plan);
+                }
+            }
+        }
+
+        /** A versioned plugin declaration found in an external parent. */
+        private record ExternalDeclaration(PluginRef plugin, ExternalPom origin) {}
+
+        private static Set<String> usedPlugins(Pom pom, List<ExternalPom> external) {
+            Set<String> used = new TreeSet<>(PluginCatalog.lifecyclePlugins(pom.packaging()));
+            pom.plugins().stream().filter(p -> !p.managed()).map(PluginRef::key).forEach(used::add);
+            external.forEach(ext -> externalBuildPlugins(ext).forEach(p -> used.add(p.key())));
+            return used;
+        }
+
+        private static Optional<ExternalDeclaration> nearestExternalDeclaration(
+                List<ExternalPom> external, String key) {
+            for (ExternalPom ext : external) {
+                for (PluginRef p : externalDeclarations(ext)) {
+                    if (p.key().equals(key) && p.version().isPresent()) {
+                        return Optional.of(new ExternalDeclaration(p, ext));
+                    }
+                }
+            }
+            return Optional.empty();
+        }
+
+        /**
+         * Fixes an inherited version: through the property in a project POM when the external
+         * declaration uses one that the project overrides, else by pinning the plugin in the
+         * topmost project POM.
+         */
+        private void planOverride(
+                PomIndex index,
+                Pom pom,
+                ExternalDeclaration declared,
+                String target,
+                PluginUpgrade upgrade,
+                Plan plan) {
+            PluginRef plugin = declared.plugin();
+            Optional<String> property =
+                    PropertyResolver.singleExpression(plugin.version().orElseThrow());
+            Optional<ValueSite> localDefinition =
+                    property.flatMap(p -> localPropertyDefinition(index, pom, p));
+            if (localDefinition.isPresent()) {
+                plan.edit(
+                        new Planned(localDefinition.get(), target, plugin.key(), upgrade.reason()));
+                return;
+            }
+            plan.override(
+                    index.localTop(pom),
+                    new PluginOverride(
+                            plugin.groupId(),
+                            plugin.artifactId(),
+                            target,
+                            !plugin.managed(),
+                            declared.origin().coordinates(),
+                            upgrade.reason()));
+        }
+
+        private static Optional<ValueSite> localPropertyDefinition(
+                PomIndex index, Pom pom, String property) {
+            List<Pom> chain = new ArrayList<>(List.of(pom));
+            chain.addAll(index.localAncestors(pom));
+            for (Pom candidate : chain) {
+                Optional<XmlElement> def =
+                        candidate.project().child("properties").flatMap(p -> p.child(property));
+                if (def.isPresent()) {
+                    return Optional.of(new ValueSite(candidate, def.get(), Optional.of(property)));
+                }
+            }
+            return Optional.empty();
+        }
+
+        /** Writes the overrides of one topmost POM (pluginManagement or build/plugins). */
+        private void addOverrides(Pom top, Collection<PluginOverride> list, EditSet set) {
+            PomEditor editor = set.of(top);
+            Map<List<String>, List<XmlSnippet>> additions = new LinkedHashMap<>();
+            for (PluginOverride o : list) {
+                List<String> path =
+                        o.buildPlugins()
+                                ? List.of("build", "plugins")
+                                : List.of("build", "pluginManagement", "plugins");
+                Optional<XmlElement> existing = PomSections.pluginIn(top, path, o.key());
+                if (existing.isPresent() && existing.get().child("version").isPresent()) {
+                    continue;
+                }
+                if (existing.isPresent()) {
+                    Position afterArtifact =
+                            existing.get()
+                                    .child("artifactId")
+                                    .map(Position::after)
+                                    .orElse(Position.last());
+                    XmlEdit.insertChild(
+                            editor.edits(),
+                            existing.get(),
+                            XmlSnippet.text("version", o.version()),
+                            afterArtifact);
+                } else {
+                    additions
+                            .computeIfAbsent(path, k -> new ArrayList<>())
+                            .add(
+                                    PomSections.pluginSnippet(
+                                            o.groupId(), o.artifactId(), o.version()));
+                }
+                editor.note(
+                        o.key()
+                                + ": version inherited from "
+                                + o.origin()
+                                + " is too old for Maven 4; pinned "
+                                + o.version()
+                                + " in "
+                                + String.join("/", path)
+                                + " ("
+                                + o.reason()
+                                + ")");
+                editor.key("plugin:" + o.key());
+                editor.key("pluginManagement:" + o.key());
+            }
+            if (!additions.isEmpty()) {
+                PomSections.addChildren(editor, top.project(), additions);
+            }
+        }
+
+        private static boolean hasLocalVersion(PomIndex index, Pom pom, String key) {
+            List<Pom> chain = new ArrayList<>(List.of(pom));
+            chain.addAll(index.localAncestors(pom));
+            return chain.stream()
+                    .anyMatch(p ->
+                            p.plugins().stream()
+                                    .anyMatch(pl ->
+                                            pl.key().equals(key)
+                                                    && pl.versionElement().isPresent()));
+        }
+
+        /**
+         * Returns plugins of an external POM's project-level build (plugins and optionally
+         * management).
+         */
+        static List<PluginRef> externalBuildPlugins(ExternalPom ext) {
+            return externalPlugins(ext, /* includeManagement= */ false);
+        }
+
+        /** Returns plugins of an external POM's build/plugins and build/pluginManagement. */
+        static List<PluginRef> externalDeclarations(ExternalPom ext) {
+            return externalPlugins(ext, /* includeManagement= */ true);
+        }
+
+        private static List<PluginRef> externalPlugins(ExternalPom ext, boolean includeManagement) {
+            List<PluginRef> result = new ArrayList<>();
+            XmlElement project = ext.doc().root();
+            project.child("build", "plugins")
+                    .ifPresent(c ->
+                            c.children("plugin")
+                                    .forEach(p -> PluginRef.of(p).ifPresent(result::add)));
+            if (includeManagement) {
+                project.child("build", "pluginManagement", "plugins")
+                        .ifPresent(c ->
+                                c.children("plugin")
+                                        .forEach(p -> PluginRef.of(p).ifPresent(result::add)));
+            }
+            return result;
+        }
+
+        private boolean isExempt(PomIndex index, Pom pom, PluginRef plugin) {
+            if ("maven-shade-plugin".equals(plugin.artifactId())) {
+                return !customTransformers(plugin.element()).isEmpty();
+            }
+            if ("quarkus-maven-plugin".equals(plugin.artifactId())) {
+                return quarkusPlatformMajor(index, pom).map(m -> m < 3).orElse(true);
+            }
+            return false;
+        }
+
+        /** Returns non-standard shade ResourceTransformer classes configured on the plugin. */
+        static List<String> customTransformers(XmlElement plugin) {
+            List<String> result = new ArrayList<>();
+            for (XmlElement config : PomSections.configurations(plugin)) {
+                config.child("transformers")
+                        .ifPresent(t ->
+                                t.children("transformer")
+                                        .forEach(tr ->
+                                                tr.attribute("implementation")
+                                                        .map(XmlAttribute::value)
+                                                        .filter(v ->
+                                                                !v.startsWith(
+                                                                        SHADE_RESOURCE_PACKAGE))
+                                                        .ifPresent(result::add)));
+            }
+            return result;
+        }
+
+        /**
+         * Returns the major version of an imported Quarkus platform BOM, if the POM imports one.
+         */
+        static Optional<Integer> quarkusPlatformMajor(PomIndex index, Pom pom) {
+            List<Pom> chain = new ArrayList<>(List.of(pom));
+            chain.addAll(index.localAncestors(pom));
+            for (Pom p : chain) {
+                PropertyResolver props = index.properties(p);
+                for (XmlElement dep : quarkusBomImports(p)) {
+                    int major =
+                            MavenVersion.parse(props.resolve(dep.childText("version").orElse("")))
+                                    .major();
+                    if (major >= 0) {
+                        return Optional.of(major);
+                    }
+                }
+            }
+            return Optional.empty();
+        }
+
+        private static List<XmlElement> quarkusBomImports(Pom pom) {
+            List<XmlElement> result = new ArrayList<>();
+            for (XmlElement container : pom.dependencyContainers()) {
+                for (XmlElement dep : container.children("dependency")) {
+                    String group = dep.childText("groupId").orElse("");
+                    boolean quarkus =
+                            "io.quarkus".equals(group) || "io.quarkus.platform".equals(group);
+                    if (quarkus && "import".equals(dep.childText("scope").orElse(""))) {
+                        result.add(dep);
+                    }
+                }
+            }
+            return result;
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            PomIndex index = state.poms();
+            for (Pom pom : index.all()) {
+                PropertyResolver props = index.properties(pom);
+                for (PluginRef plugin : pom.plugins()) {
+                    notUpgraded(index, pom, props, plugin).ifPresent(findings::add);
+                }
+                index.missingExternalParent(pom)
+                        .ifPresent(missing ->
+                                findings.add(
+                                        warning(
+                                                pom.path(),
+                                                "external parent "
+                                                        + missing
+                                                        + " is not in the local repository; plugin"
+                                                        + " versions inherited from it were not"
+                                                        + " checked. Build once with Maven 3 (to"
+                                                        + " download it) and run the script again,"
+                                                        + " or use --verify.")));
+            }
+            return new ArrayList<>(new LinkedHashSet<>(findings));
+        }
+
+        /** Reports a plugin that needs an upgrade the rule could not make. */
+        private Optional<Finding> notUpgraded(
+                PomIndex index, Pom pom, PropertyResolver props, PluginRef plugin) {
+            Optional<PluginUpgrade> upgrade = PluginCatalog.upgradeFor(plugin.key());
+            if (upgrade.isEmpty() || plugin.version().isEmpty()) {
+                return Optional.empty();
+            }
+            String current = props.resolve(plugin.version().get());
+            if (upgrade.get().upgradeFor(current).isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    warning(
+                            pom.path(),
+                            plugin.key()
+                                    + ":"
+                                    + current
+                                    + " needs at least "
+                                    + upgrade.get().minVersion()
+                                    + " for Maven 4 ("
+                                    + upgrade.get().reason()
+                                    + "), but was not upgraded because "
+                                    + whyNotUpgraded(index, pom, plugin)));
+        }
+
+        private String whyNotUpgraded(PomIndex index, Pom pom, PluginRef plugin) {
+            if (!isExempt(index, pom, plugin)) {
+                return "its version '"
+                        + plugin.version().orElse("")
+                        + "' is not defined in the project"
+                        + " (property outside the project or complex expression)";
+            }
+            if ("maven-shade-plugin".equals(plugin.artifactId())) {
+                return "it uses custom resource transformers "
+                        + customTransformers(plugin.element())
+                        + " that may break with newer versions";
+            }
+            return "the Quarkus platform version is unknown or older than 3; upgrade the platform"
+                    + " first";
+        }
+    }
+
+    /** Replaces the abandoned org.scala-tools:maven-scala-plugin by scala-maven-plugin. */
+    static final class ScalaPluginMigrationRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "scala-plugin-migration",
+                    "Replace org.scala-tools:maven-scala-plugin by"
+                            + " net.alchim31.maven:scala-maven-plugin 4.9.5",
+                    Category.REQUIRED,
+                    "The old plugin (unmaintained since 2011) calls add() on immutable lists"
+                        + " returned by the Maven 4 API. scala-maven-plugin is its maintained"
+                        + " successor with the same goals; 4.9.5 is the first version that works"
+                        + " with Maven 4.",
+                    List.of(Src.MVNUP + "PluginUpgradeStrategy.java (PLUGIN_MIGRATIONS)"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (PluginRef plugin : pom.plugins()) {
+                if (!"org.scala-tools:maven-scala-plugin".equals(plugin.key())) {
+                    continue;
+                }
+                XmlElement el = plugin.element();
+                el.child("groupId")
+                        .ifPresent(g ->
+                                editor.setText(
+                                        g,
+                                        "net.alchim31.maven",
+                                        "groupId org.scala-tools -> net.alchim31.maven"));
+                el.child("artifactId")
+                        .ifPresent(a ->
+                                editor.setText(
+                                        a,
+                                        "scala-maven-plugin",
+                                        "artifactId maven-scala-plugin -> scala-maven-plugin"));
+                Optional<XmlElement> version = el.child("version");
+                if (version.isPresent()) {
+                    editor.setText(
+                            version.get(),
+                            "4.9.5",
+                            "version " + version.get().text() + " -> 4.9.5");
+                } else {
+                    XmlEdit.insertChild(
+                            editor.edits(),
+                            el,
+                            XmlSnippet.text("version", "4.9.5"),
+                            el.child("artifactId").map(Position::after).orElse(Position.last()));
+                }
+                editor.key("plugin:org.scala-tools:maven-scala-plugin");
+                editor.key("plugin:net.alchim31.maven:scala-maven-plugin");
+            }
+        }
+    }
+
+    /** Raises plugin dependencies that break under Maven 4 (extra-enforcer-rules). */
+    static final class PluginDependencyVersionsRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "plugin-dependency-versions",
+                    "Upgrade plugin dependencies that fail with Maven 4 (extra-enforcer-rules >="
+                            + " 1.4)",
+                    Category.REQUIRED,
+                    "extra-enforcer-rules before 1.4 use a DependencyGraphBuilder API that Maven 4"
+                            + " no longer provides.",
+                    List.of(Src.MVNUP + "PluginUpgradeStrategy.java (PLUGIN_DEPENDENCY_UPGRADES)"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            EditSet set = new EditSet();
+            for (Pom pom : index.all()) {
+                PropertyResolver props = index.properties(pom);
+                for (PluginRef plugin : pom.plugins()) {
+                    for (XmlElement dependency : pluginDependencies(plugin)) {
+                        upgrade(index, pom, props, plugin, dependency, set);
+                    }
+                }
+            }
+            return set.changes(info().title());
+        }
+
+        private static List<XmlElement> pluginDependencies(PluginRef plugin) {
+            return plugin.element()
+                    .child("dependencies")
+                    .map(d -> d.children("dependency"))
+                    .orElse(List.of());
+        }
+
+        /** Raises one plugin dependency's version where it is defined, if the catalog says so. */
+        private static void upgrade(
+                PomIndex index,
+                Pom pom,
+                PropertyResolver props,
+                PluginRef plugin,
+                XmlElement dependency,
+                EditSet set) {
+            String key =
+                    dependency.childText("groupId").orElse("")
+                            + ":"
+                            + dependency.childText("artifactId").orElse("");
+            Optional<PluginUpgrade> upgrade =
+                    PluginCatalog.DEPENDENCY_UPGRADES.stream()
+                            .filter(u -> u.key().equals(key))
+                            .findFirst();
+            Optional<XmlElement> version = dependency.child("version");
+            if (upgrade.isEmpty() || version.isEmpty()) {
+                return;
+            }
+            Optional<String> target = upgrade.get().upgradeFor(props.resolve(version.get().text()));
+            Optional<ValueSite> site = ValueSite.of(index, pom, version.get());
+            if (target.isEmpty() || site.isEmpty()) {
+                return;
+            }
+            PomEditor editor = set.of(site.get().pom());
+            String detail =
+                    key
+                            + " (dependency of "
+                            + plugin.artifactId()
+                            + "): "
+                            + site.get().describe()
+                            + " -> "
+                            + target.get()
+                            + " ("
+                            + upgrade.get().reason()
+                            + ")";
+            editor.setText(site.get().element(), target.get(), detail);
+            editor.key("plugin:" + plugin.key());
+        }
+    }
+
+    /** Adds the standalone Nashorn engine to maven-antrun-plugin when it runs JavaScript. */
+    static final class AntrunNashornRule extends PerPomRule {
+        private static final Pattern JS =
+                Pattern.compile(
+                        "(?i)<(script|scriptdef)\\b[^>]*\\blanguage\\s*=\\s*"
+                                + "[\"'](javascript|js|ecmascript|nashorn)[\"']");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "antrun-nashorn",
+                    "Add org.openjdk.nashorn:nashorn-core 15.7 to maven-antrun-plugin executions"
+                            + " that run JavaScript",
+                    Category.REQUIRED,
+                    "Maven 4 needs Java 17, which no longer ships the Nashorn JavaScript engine"
+                        + " (removed in JDK 15), so Ant <script language=\"javascript\"> fails with"
+                        + " 'Unable to create javax script engine for javascript'. The standalone"
+                        + " OpenJDK Nashorn registers itself through ServiceLoader; adding it as a"
+                        + " plugin dependency restores the scripts without changing them.",
+                    List.of(
+                            Src.MVNUP + "NashornCompatibilityStrategy.java",
+                            "https://github.com/apache/maven/issues/12988",
+                            "https://openjdk.org/jeps/372"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (PluginRef plugin : pom.plugins()) {
+                if (!"maven-antrun-plugin".equals(plugin.artifactId())) {
+                    continue;
+                }
+                boolean usesJs =
+                        PomSections.configurations(plugin.element()).stream()
+                                .anyMatch(c -> JS.matcher(c.source()).find());
+                boolean hasNashorn =
+                        plugin.element()
+                                .child("dependencies")
+                                .map(d ->
+                                        d.children("dependency").stream()
+                                                .anyMatch(dep ->
+                                                        "nashorn-core"
+                                                                .equals(
+                                                                        dep.childText("artifactId")
+                                                                                .orElse(""))))
+                                .orElse(false);
+                if (!usesJs || hasNashorn) {
+                    continue;
+                }
+                XmlSnippet dependency =
+                        XmlSnippet.of(
+                                "dependency",
+                                XmlSnippet.text("groupId", "org.openjdk.nashorn"),
+                                XmlSnippet.text("artifactId", "nashorn-core"),
+                                XmlSnippet.text("version", "15.7"));
+                Optional<XmlElement> deps = plugin.element().child("dependencies");
+                if (deps.isPresent()) {
+                    XmlEdit.insertChild(editor.edits(), deps.get(), dependency, Position.last());
+                } else {
+                    XmlEdit.insertChild(
+                            editor.edits(),
+                            plugin.element(),
+                            XmlSnippet.of("dependencies", dependency),
+                            Position.last());
+                }
+                editor.note(
+                        "maven-antrun-plugin runs JavaScript: added nashorn-core 15.7 as plugin"
+                                + " dependency");
+                editor.key("plugin:" + plugin.key());
+            }
+        }
+    }
+
+    /** Fixes Automatic-Module-Name values that newer maven-archiver versions reject. */
+    static final class AutomaticModuleNameRule extends PerPomRule {
+        private static final Set<String> PACKAGING_PLUGINS =
+                Set.of(
+                        "maven-jar-plugin",
+                        "maven-war-plugin",
+                        "maven-ejb-plugin",
+                        "maven-ear-plugin",
+                        "maven-rar-plugin",
+                        "maven-shade-plugin");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "automatic-module-name",
+                    "Make invalid Automatic-Module-Name manifest entries valid (dashes become"
+                            + " dots)",
+                    Category.REQUIRED,
+                    "maven-archiver 3.3.0+ (used by the plugin versions that work with Maven 4,"
+                        + " including Maven 4's default maven-jar-plugin) fails the build on an"
+                        + " Automatic-Module-Name that is not a valid Java module name. An invalid"
+                        + " name could never be used on the module path, so replacing dashes by"
+                        + " dots (the JDK's own convention for automatic module names) does not"
+                        + " break any working consumer. Note: the manifest value of the built JAR"
+                        + " changes.",
+                    List.of(
+                            Src.MVNUP + "ModuleNameFixStrategy.java",
+                            "https://issues.apache.org/jira/browse/MSHARED-773"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            for (PluginRef plugin : pom.plugins()) {
+                if (!PACKAGING_PLUGINS.contains(plugin.artifactId())
+                        || !PluginRef.DEFAULT_GROUP.equals(plugin.groupId())) {
+                    continue;
+                }
+                for (XmlElement config : PomSections.configurations(plugin.element())) {
+                    Optional<XmlElement> name =
+                            config.child("archive", "manifestEntries", "Automatic-Module-Name");
+                    if (name.isPresent() && isFixable(name.get().text())) {
+                        String value = name.get().text();
+                        String fixed = sanitize(value);
+                        editor.setText(
+                                name.get(),
+                                fixed,
+                                plugin.artifactId()
+                                        + ": Automatic-Module-Name '"
+                                        + value
+                                        + "' -> '"
+                                        + fixed
+                                        + "'");
+                        editor.key("plugin:" + plugin.key());
+                    }
+                }
+            }
+        }
+
+        /** Returns whether a literal module name is invalid but becomes valid when sanitized. */
+        private static boolean isFixable(String value) {
+            return !value.isEmpty()
+                    && !value.contains("${")
+                    && !SourceVersion.isName(value)
+                    && SourceVersion.isName(sanitize(value));
+        }
+
+        /** Replaces dashes by dots and removes empty segments ("a--b-" becomes "a.b"). */
+        static String sanitize(String name) {
+            return name.replace('-', '.').replaceAll("\\.{2,}", ".").replaceAll("^\\.|\\.$", "");
+        }
+    }
+
+    /** Excludes binary files found in filtered resource directories from filtering. */
+    static final class FilteredBinaryResourcesRule extends PerPomRule {
+        private static final List<String> BINARY =
+                List.of(
+                        "xlsx",
+                        "xls",
+                        "docx",
+                        "doc",
+                        "pptx",
+                        "pdf",
+                        "zip",
+                        "tar",
+                        "gz",
+                        "jar",
+                        "class",
+                        "so",
+                        "dll",
+                        "exe",
+                        "ico",
+                        "tif",
+                        "tiff",
+                        "webp",
+                        "woff",
+                        "woff2",
+                        "ttf",
+                        "otf",
+                        "eot",
+                        "jks",
+                        "p12",
+                        "keystore",
+                        "der",
+                        "bin");
+        private static final Set<String> FILTERING_DEFAULTS =
+                Set.of("jpg", "jpeg", "gif", "bmp", "png");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "filtered-binary-resources",
+                    "Exclude binary files in filtered resource directories from filtering",
+                    Category.REQUIRED,
+                    "Maven 4 decodes filtered resources strictly as text, so binary files (e.g."
+                        + " .xlsx, fonts, keystores) in a directory with"
+                        + " <filtering>true</filtering> fail with MalformedInputException; Maven 3"
+                        + " copied them with silent corruption. Only extensions actually present in"
+                        + " such directories are added to maven-resources-plugin's"
+                        + " <nonFilteredFileExtensions> (merged with any existing list).",
+                    List.of(
+                            Src.MVNUP + "ResourceFilteringStrategy.java",
+                            "https://github.com/apache/maven/issues/12455",
+                            "https://maven.apache.org/plugins/maven-resources-plugin/examples/binaries-filtering.html"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            Set<String> found = binaryExtensionsInFilteredResources(state, pom);
+            found.removeAll(configuredExtensions(state.poms(), pom));
+            found.removeAll(FILTERING_DEFAULTS);
+            if (found.isEmpty()) {
+                return;
+            }
+            List<XmlSnippet> entries =
+                    found.stream()
+                            .map(e -> XmlSnippet.text("nonFilteredFileExtension", e))
+                            .toList();
+            addExtensions(pom, editor, entries);
+            editor.note(
+                    "filtered resources contain binary files; excluded extensions "
+                            + found
+                            + " from filtering");
+            editor.key("plugin:" + PluginRef.DEFAULT_GROUP + ":maven-resources-plugin");
+            editor.key("pluginManagement:" + PluginRef.DEFAULT_GROUP + ":maven-resources-plugin");
+        }
+
+        /** Returns the binary file extensions found in filtered (test) resource directories. */
+        private static Set<String> binaryExtensionsInFilteredResources(
+                ProjectState state, Pom pom) {
+            Set<String> found = new TreeSet<>();
+            for (XmlElement base : pom.modelBases()) {
+                for (XmlElement resource : filteredResources(base, "resources", "resource")) {
+                    String dir = resource.childText("directory").orElse("src/main/resources");
+                    found.addAll(binaryExtensionsIn(state, pom, dir));
+                }
+                for (XmlElement resource :
+                        filteredResources(base, "testResources", "testResource")) {
+                    String dir = resource.childText("directory").orElse("src/test/resources");
+                    found.addAll(binaryExtensionsIn(state, pom, dir));
+                }
+            }
+            return found;
+        }
+
+        private static List<XmlElement> filteredResources(
+                XmlElement base, String container, String element) {
+            return base
+                    .child("build", container)
+                    .map(c -> c.children(element))
+                    .orElse(List.of())
+                    .stream()
+                    .filter(r -> "true".equals(r.childText("filtering").orElse("")))
+                    .toList();
+        }
+
+        /**
+         * Adds extension entries: into an existing nonFilteredFileExtensions list, else into the
+         * configuration of a declared maven-resources-plugin, else into a new pluginManagement
+         * entry without version (the version stays whatever Maven or a parent chooses).
+         */
+        private static void addExtensions(Pom pom, PomEditor editor, List<XmlSnippet> entries) {
+            List<PluginRef> plugins = resourcesPlugins(pom);
+            Optional<XmlElement> existingList =
+                    plugins.stream()
+                            .flatMap(p ->
+                                    p
+                                            .element()
+                                            .child("configuration", "nonFilteredFileExtensions")
+                                            .stream())
+                            .findFirst();
+            if (existingList.isPresent()) {
+                entries.forEach(e ->
+                        XmlEdit.insertChild(
+                                editor.edits(), existingList.get(), e, Position.last()));
+                return;
+            }
+            XmlSnippet list = XmlSnippet.of("nonFilteredFileExtensions", entries);
+            Optional<XmlElement> plugin = plugins.stream().map(PluginRef::element).findFirst();
+            Optional<XmlElement> configuration = plugin.flatMap(p -> p.child("configuration"));
+            if (configuration.isPresent()) {
+                XmlEdit.insertChild(editor.edits(), configuration.get(), list, Position.last());
+            } else if (plugin.isPresent()) {
+                XmlEdit.insertChild(
+                        editor.edits(),
+                        plugin.get(),
+                        XmlSnippet.of("configuration", list),
+                        Position.last());
+            } else {
+                XmlSnippet snippet =
+                        XmlSnippet.of(
+                                "plugin",
+                                XmlSnippet.text("groupId", PluginRef.DEFAULT_GROUP),
+                                XmlSnippet.text("artifactId", "maven-resources-plugin"),
+                                XmlSnippet.of("configuration", list));
+                PomSections.addChildren(
+                        editor,
+                        pom.project(),
+                        List.of("build", "pluginManagement", "plugins"),
+                        List.of(snippet));
+            }
+        }
+
+        private static List<PluginRef> resourcesPlugins(Pom pom) {
+            return pom.plugins().stream()
+                    .filter(p ->
+                            "maven-resources-plugin".equals(p.artifactId())
+                                    && PluginRef.DEFAULT_GROUP.equals(p.groupId()))
+                    .toList();
+        }
+
+        private static Set<String> binaryExtensionsIn(
+                ProjectState state, Pom pom, String directory) {
+            String dir = directory.replace("${project.basedir}/", "").replace("${basedir}/", "");
+            Set<String> result = new TreeSet<>();
+            if (dir.contains("${")) {
+                return result;
+            }
+            Optional<String> resolved = ProjectPaths.resolve(pom.directory(), dir);
+            if (resolved.isEmpty()) {
+                return result;
+            }
+            String prefix = resolved.get().isEmpty() ? "" : resolved.get() + "/";
+            for (String path : state.paths()) {
+                if (path.startsWith(prefix) && path.contains(".")) {
+                    String ext = path.substring(path.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+                    if (BINARY.contains(ext)) {
+                        result.add(ext);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static Set<String> configuredExtensions(PomIndex index, Pom pom) {
+            Set<String> result = new TreeSet<>();
+            List<Pom> chain = new ArrayList<>(List.of(pom));
+            chain.addAll(index.localAncestors(pom));
+            for (Pom p : chain) {
+                for (PluginRef plugin : resourcesPlugins(p)) {
+                    for (XmlElement config : PomSections.configurations(plugin.element())) {
+                        config.child("nonFilteredFileExtensions")
+                                .ifPresent(l ->
+                                        l.children()
+                                                .forEach(e ->
+                                                        result.add(
+                                                                e.text()
+                                                                        .toLowerCase(
+                                                                                Locale.ROOT))));
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    /** Removes flatten-maven-plugin when it only resolves CI-friendly versions. */
+    static final class FlattenPluginRule implements Rule {
+        private static final Set<String> CI_ONLY_MODES = Set.of("resolveCiFriendliesOnly");
+        private static final Set<String> FLATTEN_GOALS = Set.of("flatten", "clean");
+        private static final Set<String> PLUGIN_CHILDREN =
+                Set.of(
+                        "groupId",
+                        "artifactId",
+                        "version",
+                        "configuration",
+                        "executions",
+                        "inherited");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "flatten-ci-friendly",
+                    "Remove flatten-maven-plugin when it only resolves CI-friendly versions",
+                    Category.CLEANUP,
+                    "Maven 4 fully supports CI-friendly versions (${revision}, ${sha1},"
+                        + " ${changelist}): the consumer POM it installs and deploys has them"
+                        + " resolved, so a flatten-maven-plugin configured with"
+                        + " flattenMode=resolveCiFriendliesOnly (and optionally updatePomFile) is"
+                        + " unnecessary. Any other flatten configuration changes the published POM"
+                        + " in other ways and is kept. A property used only for the plugin's"
+                        + " version is removed with it.",
+                    List.of(
+                            Src.GUIDE + "#CI-friendly_variables_without_flatten-maven-plugin",
+                            Src.WHATS_NEW + "#Full_support_of_CI-friendly_variables",
+                            "https://www.mojohaus.org/flatten-maven-plugin/flatten-mojo.html#flattenMode"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            EditSet set = new EditSet();
+            for (Pom pom : index.all()) {
+                for (PluginRef plugin : pom.plugins()) {
+                    if (!"org.codehaus.mojo:flatten-maven-plugin".equals(plugin.key())
+                            || !isCiOnly(plugin.element())) {
+                        continue;
+                    }
+                    PomEditor editor = set.of(pom);
+                    PomSections.removeWithEmptyContainers(
+                            editor,
+                            plugin.element(),
+                            "removed flatten-maven-plugin ("
+                                    + (plugin.managed() ? "pluginManagement" : "plugins")
+                                    + "): it only resolved CI-friendly versions, which Maven 4 does"
+                                    + " itself");
+                    editor.key("plugin:" + plugin.key());
+                    editor.key("pluginManagement:" + plugin.key());
+                    plugin.version()
+                            .flatMap(PropertyResolver::singleExpression)
+                            .ifPresent(property ->
+                                    removeUnusedProperty(state, index, pom, plugin, property, set));
+                }
+            }
+            return set.changes(info().title());
+        }
+
+        /**
+         * Returns whether a flatten-maven-plugin declaration only resolves CI-friendly versions:
+         * flattenMode resolveCiFriendliesOnly, optionally updatePomFile=true, flatten/clean goals
+         * and no other plugin elements.
+         */
+        private static boolean isCiOnly(XmlElement plugin) {
+            List<XmlElement> configs = PomSections.configurations(plugin);
+            boolean modeOk = false;
+            for (XmlElement config : configs) {
+                modeOk |=
+                        config.childText("flattenMode").map(CI_ONLY_MODES::contains).orElse(false);
+                for (XmlElement option : config.children()) {
+                    if (!isCiOnlyOption(option)) {
+                        return false;
+                    }
+                }
+            }
+            for (XmlElement goal : goals(plugin)) {
+                if (!FLATTEN_GOALS.contains(goal.text())) {
+                    return false;
+                }
+            }
+            boolean onlyKnownChildren =
+                    plugin.children().stream().allMatch(c -> PLUGIN_CHILDREN.contains(c.name()));
+            return modeOk && onlyKnownChildren;
+        }
+
+        private static boolean isCiOnlyOption(XmlElement option) {
+            boolean ciMode =
+                    "flattenMode".equals(option.name()) && CI_ONLY_MODES.contains(option.text());
+            boolean updatePom =
+                    "updatePomFile".equals(option.name()) && "true".equals(option.text());
+            return ciMode || updatePom;
+        }
+
+        private static List<XmlElement> goals(XmlElement plugin) {
+            List<XmlElement> goals = new ArrayList<>();
+            for (XmlElement execution :
+                    plugin.child("executions")
+                            .map(e -> e.children("execution"))
+                            .orElse(List.of())) {
+                execution.child("goals").ifPresent(g -> goals.addAll(g.children("goal")));
+            }
+            return goals;
+        }
+
+        private static void removeUnusedProperty(
+                ProjectState state,
+                PomIndex index,
+                Pom pom,
+                PluginRef plugin,
+                String property,
+                EditSet set) {
+            String expression = "${" + property + "}";
+            long uses =
+                    state.files().entrySet().stream()
+                            .filter(e ->
+                                    index.contains(e.getKey()) || e.getKey().startsWith(".mvn/"))
+                            .mapToLong(e -> occurrences(e.getValue().text(), expression))
+                            .sum();
+            if (uses > 1) {
+                return;
+            }
+            Optional<ValueSite> site =
+                    ValueSite.of(index, pom, plugin.versionElement().orElseThrow());
+            site.filter(s -> s.property().isPresent())
+                    .ifPresent(s -> {
+                        PomEditor editor = set.of(s.pom());
+                        editor.remove(
+                                s.element(),
+                                "removed property "
+                                        + property
+                                        + " (only used for flatten-maven-plugin)");
+                        editor.key("property:" + property);
+                    });
+        }
+
+        private static long occurrences(String text, String needle) {
+            long count = 0;
+            for (int i = text.indexOf(needle);
+                    i >= 0;
+                    i = text.indexOf(needle, i + needle.length())) {
+                count++;
+            }
+            return count;
+        }
+    }
+
+    /** Raises a compilation target the required build JDK can no longer compile for. */
+    static final class CompilerLevelFloorRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "compiler-level-floor",
+                    "Raise --source/--target/--release values the required build JDK no longer"
+                            + " supports",
+                    Category.REQUIRED,
+                    "Maven 4 runs on Java 17+, whose javac rejects source/target levels below 7"
+                        + " (JEP 182 retirement; JDK 21+ rejects below 8). Maven 4.0.0-rc-7 itself"
+                        + " reports a clear error for such levels. The level is raised to the"
+                        + " lowest value the required build JDK accepts, nothing else is changed."
+                        + " Skipped when maven-toolchains-plugin selects a separate compiler JDK.",
+                    List.of(
+                            "https://openjdk.org/jeps/182",
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-impl/src/main/java/org/apache/maven/impl/JdkSourceLevelSupport.java",
+                            Src.RELEASE_NOTES + " (#12922)"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            JavaRequirement java = state.java();
+            if (java.toolchains()) {
+                return List.of();
+            }
+            PomIndex index = state.poms();
+            EditSet set = new EditSet();
+            for (Pom pom : index.all()) {
+                PropertyResolver props = index.properties(pom);
+                for (CompileLevel level : CompileLevel.find(pom)) {
+                    Optional<Integer> feature = JavaVersions.feature(props.resolve(level.value()));
+                    Optional<ValueSite> site = ValueSite.of(index, pom, level.element());
+                    if (feature.isEmpty()
+                            || feature.get() >= java.minimumSourceLevel()
+                            || site.isEmpty()) {
+                        continue;
+                    }
+                    String newValue =
+                            JavaVersions.formatLike(
+                                    site.get().element().text(), java.minimumSourceLevel());
+                    PomEditor editor = set.of(site.get().pom());
+                    editor.setText(
+                            site.get().element(),
+                            newValue,
+                            level.description()
+                                    + " "
+                                    + site.get().element().text()
+                                    + " -> "
+                                    + newValue
+                                    + " (lowest level JDK "
+                                    + java.buildJdk()
+                                    + " supports)");
+                    editor.key("plugin:" + PluginRef.DEFAULT_GROUP + ":maven-compiler-plugin");
+                    site.get().property().ifPresent(p -> editor.key("property:" + p));
+                    if (site.get()
+                            .element()
+                            .parent()
+                            .map(p -> "properties".equals(p.name()))
+                            .orElse(false)) {
+                        editor.key("property:" + site.get().element().name());
+                    }
+                }
+            }
+            return set.changes(info().title());
+        }
+    }
+
+    /** Lets the Enforcer's requireMavenVersion rule accept the target Maven version. */
+    static final class EnforcerMavenVersionRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "enforcer-require-maven-version",
+                    "Update Enforcer requireMavenVersion ranges that exclude Maven "
+                            + Target.MAVEN_VERSION,
+                    Category.REQUIRED,
+                    "A range such as [3.8.8,4) makes the Enforcer fail the build on Maven 4. Ranges"
+                        + " that exclude the target version are replaced by the target version"
+                        + " itself (Enforcer semantics: 'at least'), which also documents that the"
+                        + " migrated build needs Maven 4. Note that 4.0.0-rc-7 is lower than 4.0.0,"
+                        + " so a range starting at 4.0.0 also excludes it.",
+                    List.of(
+                            Src.MVNUP + "EnforcerVersionRangeStrategy.java",
+                            Src.GUIDE + "#Install_and_use_Maven_4",
+                            "https://maven.apache.org/enforcer/enforcer-rules/requireMavenVersion.html"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            PropertyResolver props = state.poms().properties(pom);
+            for (XmlElement version : EnforcerRules.versions(pom, "requireMavenVersion")) {
+                Optional<VersionRange> range = VersionRange.parse(props.resolve(version.text()));
+                Optional<ValueSite> site = ValueSite.of(state.poms(), pom, version);
+                if (range.isPresent()
+                        && site.isPresent()
+                        && site.get().pom().equals(pom)
+                        && excludesTarget(range.get())) {
+                    editor.setText(
+                            site.get().element(),
+                            Target.MAVEN_VERSION,
+                            "requireMavenVersion "
+                                    + site.get().element().text()
+                                    + " -> "
+                                    + Target.MAVEN_VERSION);
+                    editor.key("plugin:" + PluginRef.DEFAULT_GROUP + ":maven-enforcer-plugin");
+                }
+            }
+        }
+
+        /**
+         * Returns whether a requireMavenVersion range rejects the target: either the target itself
+         * or its release form (4.0.0-rc-7 sorts below 4.0.0, so "[3.6.3,4)" admits the RC only
+         * through a qualifier-ordering quirk and would reject the GA release).
+         */
+        static boolean excludesTarget(VersionRange range) {
+            String release = Target.MAVEN_VERSION.replaceAll("-.*$", "");
+            return !range.contains(MavenVersion.parse(Target.MAVEN_VERSION))
+                    || !range.contains(MavenVersion.parse(release));
+        }
+    }
+
+    /** Writes the required build JDK into an existing Enforcer requireJavaVersion rule. */
+    static final class EnforcerJavaVersionRule extends PerPomRule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "enforcer-require-java-version",
+                    "Raise existing Enforcer requireJavaVersion rules to the required build JDK",
+                    Category.MODERNIZATION,
+                    "The minimum JDK that can run the migrated build (Maven 4 needs 17; plugins and"
+                        + " the compile release may need more, see the Java section of the report)"
+                        + " is recorded where the project already declares a minimum. Values that"
+                        + " are already high enough are kept; ranges with an upper bound below the"
+                        + " requirement are reported instead.",
+                    List.of(
+                            Src.HISTORY,
+                            "https://maven.apache.org/enforcer/enforcer-rules/requireJavaVersion.html"));
+        }
+
+        @Override
+        void edit(ProjectState state, Pom pom, PomEditor editor) {
+            int required = state.java().buildJdk();
+            PropertyResolver props = state.poms().properties(pom);
+            for (XmlElement version : EnforcerRules.versions(pom, "requireJavaVersion")) {
+                Optional<ValueSite> site =
+                        ValueSite.of(state.poms(), pom, version).filter(s -> s.pom().equals(pom));
+                Optional<VersionRange> range = VersionRange.parse(props.resolve(version.text()));
+                if (site.isPresent() && range.isPresent() && needsRaise(range.get(), required)) {
+                    String old = site.get().element().text();
+                    String newValue =
+                            isRange(old) ? "[" + required + ",)" : Integer.toString(required);
+                    editor.setText(
+                            site.get().element(),
+                            newValue,
+                            "requireJavaVersion "
+                                    + old
+                                    + " -> "
+                                    + newValue
+                                    + " (minimum JDK to run the build)");
+                    editor.key("plugin:" + PluginRef.DEFAULT_GROUP + ":maven-enforcer-plugin");
+                }
+            }
+        }
+
+        /**
+         * Returns whether a requireJavaVersion range is open-ended upwards but starts below the
+         * requirement. Ranges with an upper bound are left alone (and reported by detect when they
+         * exclude the requirement).
+         */
+        private static boolean needsRaise(VersionRange range, int required) {
+            boolean openEnded = range.contains(MavenVersion.parse("999"));
+            int lower =
+                    range.lowestLowerBound()
+                            .flatMap(l -> JavaVersions.feature(l.toString()))
+                            .orElse(0);
+            return openEnded && lower < required;
+        }
+
+        private static boolean isRange(String value) {
+            String v = value.trim();
+            return v.startsWith("[") || v.startsWith("(");
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            int required = state.java().buildJdk();
+            for (Pom pom : state.poms().all()) {
+                PropertyResolver props = state.poms().properties(pom);
+                for (XmlElement version : EnforcerRules.versions(pom, "requireJavaVersion")) {
+                    Optional<VersionRange> range =
+                            VersionRange.parse(props.resolve(version.text()));
+                    if (range.isPresent()
+                            && !range.get()
+                                    .contains(MavenVersion.parse(Integer.toString(required)))) {
+                        findings.add(
+                                new Finding(
+                                        info().id(),
+                                        Severity.WARNING,
+                                        pom.path(),
+                                        "requireJavaVersion '"
+                                                + version.text()
+                                                + "' excludes Java "
+                                                + required
+                                                + ", the minimum JDK to run the migrated build;"
+                                                + " adjust it manually"));
+                    }
+                }
+            }
+            return findings;
+        }
+    }
+
+    /** Finds Enforcer rule versions in a POM. */
+    static final class EnforcerRules {
+        private EnforcerRules() {}
+
+        /**
+         * Returns the {@code <version>} elements of the named Enforcer rule in all configurations.
+         */
+        static List<XmlElement> versions(Pom pom, String ruleName) {
+            List<XmlElement> result = new ArrayList<>();
+            for (PluginRef plugin : pom.plugins()) {
+                if (!"maven-enforcer-plugin".equals(plugin.artifactId())) {
+                    continue;
+                }
+                for (XmlElement config : PomSections.configurations(plugin.element())) {
+                    config.child("rules")
+                            .ifPresent(rules ->
+                                    rules.children(ruleName)
+                                            .forEach(r ->
+                                                    r.child("version").ifPresent(result::add)));
+                }
+            }
+            return result;
+        }
+    }
+
+    // =============================================================================================
+    // 4d. RULES - .mvn configuration, wrapper, CI files, detections
+    // =============================================================================================
+
+    /** Removes or renames command-line options in .mvn/maven.config that Maven 4 dropped. */
+    static final class MavenConfigOptionsRule implements Rule {
+        private static final Set<String> REMOVED =
+                Set.of(
+                        "-npr",
+                        "--no-plugin-registry",
+                        "-cpu",
+                        "--check-plugin-updates",
+                        "-up",
+                        "--update-plugins",
+                        "-npu",
+                        "--no-plugin-updates",
+                        "-llr",
+                        "--legacy-local-repository");
+        private static final Map<String, String> RENAMED =
+                Map.of(
+                        "-gs",
+                        "-is",
+                        "--global-settings",
+                        "--install-settings",
+                        "-gt",
+                        "-it",
+                        "--global-toolchains",
+                        "--install-toolchains");
+        private static final Set<String> MOVED_TO_MVNENC =
+                Set.of("-emp", "--encrypt-master-password", "-ep", "--encrypt-password");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "maven-config-options",
+                    "Remove or rename .mvn/maven.config options that Maven 4 dropped",
+                    Category.REQUIRED,
+                    "Maven 4's command line no longer knows the no-op options -npr, -cpu, -up, -npu"
+                        + " and -llr (deprecated no-ops in Maven 3; '-up' now even starts mvnup),"
+                        + " so they fail with 'Unrecognized option'; removing them keeps the"
+                        + " behaviour. -gs/-gt are deprecated in favour of -is/-it (same meaning)."
+                        + " Password encryption options moved to the separate mvnenc tool and are"
+                        + " reported. Each line of maven.config is one argument, so the file is"
+                        + " edited line by line.",
+                    List.of(
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/CommonsCliOptions.java"
+                                + " and mvn/CommonsCliMavenOptions.java",
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/mvn/MavenParser.java"
+                                + " (parseMavenConfigOptions)",
+                            "https://maven.apache.org/guides/mini/guide-encryption-4.html"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            Optional<FileContent> file = state.file(MavenConfig.PATH);
+            if (file.isEmpty()) {
+                return List.of();
+            }
+            List<String> details = new ArrayList<>();
+            StringBuilder out = new StringBuilder();
+            for (String line : file.get().text().split("(?<=\n)", -1)) {
+                String body = line.replaceAll("\r?\n$", "");
+                String argument = body.strip();
+                if (REMOVED.contains(argument)) {
+                    details.add("removed option " + argument);
+                } else {
+                    out.append(rename(body, argument, details))
+                            .append(line.substring(body.length()));
+                }
+            }
+            String newText = out.toString();
+            if (newText.equals(file.get().text())) {
+                return List.of();
+            }
+            return List.of(
+                    Change.of(
+                            MavenConfig.PATH,
+                            file.get().withText(newText),
+                            info().title(),
+                            details));
+        }
+
+        /** Renames a deprecated option, also in the "--long-option=value" form. */
+        private static String rename(String body, String argument, List<String> details) {
+            for (Map.Entry<String, String> e : RENAMED.entrySet()) {
+                boolean exact = argument.equals(e.getKey());
+                boolean withValue =
+                        e.getKey().startsWith("--") && argument.startsWith(e.getKey() + "=");
+                if (exact || withValue) {
+                    details.add("renamed option " + e.getKey() + " -> " + e.getValue());
+                    int at = body.indexOf(e.getKey());
+                    return body.substring(0, at)
+                            + e.getValue()
+                            + body.substring(at + e.getKey().length());
+                }
+            }
+            return body;
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            return MavenConfig.arguments(state.text(MavenConfig.PATH).orElse("")).stream()
+                    .filter(MOVED_TO_MVNENC::contains)
+                    .map(t ->
+                            new Finding(
+                                    info().id(),
+                                    Severity.WARNING,
+                                    MavenConfig.PATH,
+                                    "option "
+                                            + t
+                                            + " was removed in Maven 4; encrypt passwords with the"
+                                            + " separate 'mvnenc' tool instead"))
+                    .toList();
+        }
+    }
+
+    /** Points the Maven Wrapper at the target Maven and uses the only-script launcher. */
+    static final class MavenWrapperRule implements Rule {
+        static final String PROPERTIES = ".mvn/wrapper/maven-wrapper.properties";
+        private static final Pattern DIST_URL =
+                Pattern.compile(
+                        "^(.*/org/apache/maven/apache-maven/)([^/]+)(/apache-maven-)([^/]+?)(-bin\\.(?:zip|tar\\.gz))$");
+        private static final List<String> OBSOLETE_FILES =
+                List.of(
+                        ".mvn/wrapper/maven-wrapper.jar",
+                        ".mvn/wrapper/MavenWrapperDownloader.java");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "maven-wrapper",
+                    "Make the Maven Wrapper run Maven "
+                            + Target.MAVEN_VERSION
+                            + " (only-script launcher "
+                            + Target.WRAPPER_VERSION
+                            + ")",
+                    Category.REQUIRED,
+                    "The migrated POMs (model 4.1.0) can only be built by Maven 4, so the wrapper's"
+                        + " distributionUrl (and distributionSha256Sum, if present) must point at "
+                            + Target.MAVEN_VERSION
+                            + ". Jar-based wrapper launchers start Maven through its class-world"
+                            + " configuration instead of bin/mvn and broke with Maven 4 betas and"
+                            + " RCs (apache/maven#2520); they are replaced by the official "
+                            + Target.WRAPPER_VERSION
+                            + " only-script launchers, which run the distribution's own bin/mvn. A"
+                            + " project without a wrapper gets one (unless --no-wrapper), so every"
+                            + " build uses Maven 4 and .mvn marks the root directory.",
+                    List.of(
+                            Src.GUIDE + "#Install_and_use_Maven_4",
+                            "https://maven.apache.org/tools/wrapper/",
+                            "https://github.com/apache/maven/issues/2520",
+                            "https://repo.maven.apache.org/maven2/org/apache/maven/wrapper/maven-wrapper-distribution/"
+                                    + Target.WRAPPER_VERSION
+                                    + "/"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            Optional<FileContent> props = state.file(PROPERTIES);
+            boolean hasScripts = state.exists("mvnw") || state.exists("mvnw.cmd");
+            if (props.isEmpty() && !hasScripts) {
+                return state.addWrapper() ? createWrapper() : List.of();
+            }
+            if (props.isEmpty()) {
+                return List.of();
+            }
+            List<Change> changes = new ArrayList<>();
+            boolean replaceScripts = needsNewLaunchers(state, props.get().text());
+            updateProperties(props.get(), replaceScripts).ifPresent(changes::add);
+            if (replaceScripts) {
+                changes.addAll(scriptChanges(state));
+                for (String obsolete : OBSOLETE_FILES) {
+                    if (state.exists(obsolete)) {
+                        changes.add(
+                                Change.delete(
+                                        obsolete,
+                                        "removed "
+                                                + obsolete
+                                                + " (not used by the only-script launcher)"));
+                    }
+                }
+            }
+            return changes;
+        }
+
+        private static boolean needsNewLaunchers(ProjectState state, String properties) {
+            boolean onlyScript =
+                    properties
+                            .lines()
+                            .anyMatch(l -> "distributionType=only-script".equals(l.trim()));
+            boolean jarPresent = OBSOLETE_FILES.stream().anyMatch(state::exists);
+            String version =
+                    properties
+                            .lines()
+                            .map(String::trim)
+                            .filter(l -> l.startsWith("wrapperVersion="))
+                            .map(l -> l.substring(15).trim())
+                            .findFirst()
+                            .orElse("0");
+            return !onlyScript
+                    || jarPresent
+                    || MavenVersion.parse(version).isBefore("3.3.0")
+                    || !state.exists("mvnw")
+                    || !state.exists("mvnw.cmd");
+        }
+
+        private Optional<Change> updateProperties(FileContent file, boolean onlyScript) {
+            String nl = LineEndings.detect(file.text());
+            List<String> lines = new ArrayList<>(List.of(file.text().split("\r?\n", -1)));
+            Optional<String> url =
+                    PropertyLines.value(lines, "distributionUrl")
+                            .flatMap(MavenWrapperRule::targetUrl);
+            if (url.isEmpty()) {
+                return Optional.empty();
+            }
+            List<String> details = new ArrayList<>();
+            PropertyLines.set(lines, "distributionUrl", url.get(), details);
+            if (PropertyLines.value(lines, "distributionSha256Sum").isPresent()) {
+                PropertyLines.set(
+                        lines, "distributionSha256Sum", Target.MAVEN_DISTRIBUTION_SHA256, details);
+            }
+            if (onlyScript) {
+                PropertyLines.setOrInsert(
+                        lines, "wrapperVersion", Target.WRAPPER_VERSION, 0, details);
+                int afterVersion = PropertyLines.indexOf(lines, "wrapperVersion") + 1;
+                PropertyLines.setOrInsert(
+                        lines, "distributionType", "only-script", afterVersion, details);
+                PropertyLines.remove(lines, "wrapperUrl", details);
+                PropertyLines.remove(lines, "wrapperSha256Sum", details);
+            }
+            String newText = String.join(nl, lines);
+            if (newText.equals(file.text())) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    Change.of(PROPERTIES, file.withText(newText), info().title(), details));
+        }
+
+        /** Returns the distribution URL pointing at the target version, if the URL is standard. */
+        static Optional<String> targetUrl(String url) {
+            Matcher m = DIST_URL.matcher(url);
+            if (!m.matches()) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    m.group(1)
+                            + Target.MAVEN_VERSION
+                            + m.group(3)
+                            + Target.MAVEN_VERSION
+                            + m.group(5));
+        }
+
+        private List<Change> scriptChanges(ProjectState state) {
+            List<Change> changes = new ArrayList<>();
+            FileContent mvnw = WrapperScripts.mvnw();
+            FileContent mvnwCmd = WrapperScripts.mvnwCmd();
+            if (!state.text("mvnw").equals(Optional.of(mvnw.text()))) {
+                changes.add(
+                        Change.of(
+                                "mvnw",
+                                mvnw,
+                                "mvnw replaced by the Maven Wrapper "
+                                        + Target.WRAPPER_VERSION
+                                        + " only-script launcher",
+                                List.of()));
+            }
+            if (!state.text("mvnw.cmd").equals(Optional.of(mvnwCmd.text()))) {
+                changes.add(
+                        Change.of(
+                                "mvnw.cmd",
+                                mvnwCmd,
+                                "mvnw.cmd replaced by the Maven Wrapper "
+                                        + Target.WRAPPER_VERSION
+                                        + " only-script launcher",
+                                List.of()));
+            }
+            return changes;
+        }
+
+        private List<Change> createWrapper() {
+            String props =
+                    "wrapperVersion="
+                            + Target.WRAPPER_VERSION
+                            + "\n"
+                            + "distributionType=only-script\n"
+                            + "distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/"
+                            + Target.MAVEN_VERSION
+                            + "/apache-maven-"
+                            + Target.MAVEN_VERSION
+                            + "-bin.zip\n"
+                            + "distributionSha256Sum="
+                            + Target.MAVEN_DISTRIBUTION_SHA256
+                            + "\n";
+            List<Change> changes = new ArrayList<>();
+            changes.add(
+                    Change.of(
+                            PROPERTIES,
+                            new FileContent(props, TextFormat.UTF8, /* executable= */ false),
+                            "added Maven Wrapper configuration for Maven " + Target.MAVEN_VERSION,
+                            List.of()));
+            changes.add(
+                    Change.of(
+                            "mvnw",
+                            WrapperScripts.mvnw(),
+                            "added Maven Wrapper launcher mvnw",
+                            List.of()));
+            changes.add(
+                    Change.of(
+                            "mvnw.cmd",
+                            WrapperScripts.mvnwCmd(),
+                            "added Maven Wrapper launcher mvnw.cmd",
+                            List.of()));
+            return changes;
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            Optional<String> props = state.text(PROPERTIES);
+            if (props.isEmpty() && (state.exists("mvnw") || state.exists("mvnw.cmd"))) {
+                findings.add(
+                        new Finding(
+                                info().id(),
+                                Severity.WARNING,
+                                "mvnw",
+                                "mvnw exists but "
+                                        + PROPERTIES
+                                        + " does not; the wrapper was not updated"));
+            }
+            props.flatMap(text -> PropertyLines.value(text.lines().toList(), "distributionUrl"))
+                    .filter(url -> targetUrl(url).isEmpty())
+                    .ifPresent(url ->
+                            findings.add(
+                                    new Finding(
+                                            info().id(),
+                                            Severity.WARNING,
+                                            PROPERTIES,
+                                            "distributionUrl has a non-standard form and was not"
+                                                    + " changed; point it at apache-maven-"
+                                                    + Target.MAVEN_VERSION
+                                                    + "-bin.zip manually")));
+            if (props.isEmpty() && !state.addWrapper()) {
+                findings.add(
+                        new Finding(
+                                info().id(),
+                                Severity.INFO,
+                                "",
+                                "no Maven Wrapper (--no-wrapper): make sure every build uses Maven "
+                                        + Target.MAVEN_VERSION));
+            }
+            return findings;
+        }
+    }
+
+    /**
+     * Edits "key=value" lines of a .properties file in place, keeping comments, order and every
+     * line it does not touch. Each edit appends a human-readable detail line.
+     */
+    static final class PropertyLines {
+        private PropertyLines() {}
+
+        /** Returns the index of the line defining {@code key}, or -1. */
+        static int indexOf(List<String> lines, String key) {
+            for (int i = 0; i < lines.size(); i++) {
+                String line = lines.get(i);
+                int eq = line.indexOf('=');
+                if (eq > 0
+                        && !line.stripLeading().startsWith("#")
+                        && line.substring(0, eq).trim().equals(key)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /** Returns the trimmed value of {@code key}. */
+        static Optional<String> value(List<String> lines, String key) {
+            int i = indexOf(lines, key);
+            return i < 0
+                    ? Optional.empty()
+                    : Optional.of(lines.get(i).substring(lines.get(i).indexOf('=') + 1).trim());
+        }
+
+        /** Sets the value of an existing key (no-op when absent or equal). */
+        static void set(List<String> lines, String key, String value, List<String> details) {
+            int i = indexOf(lines, key);
+            if (i >= 0 && !value(lines, key).orElse("").equals(value)) {
+                details.add(key + " " + value(lines, key).orElse("") + " -> " + value);
+                lines.set(i, key + "=" + value);
+            }
+        }
+
+        /** Sets the value of a key, inserting "key=value" at {@code insertAt} when absent. */
+        static void setOrInsert(
+                List<String> lines, String key, String value, int insertAt, List<String> details) {
+            if (indexOf(lines, key) < 0) {
+                lines.add(insertAt, key + "=" + value);
+                details.add("added " + key + "=" + value);
+            } else {
+                set(lines, key, value, details);
+            }
+        }
+
+        /** Removes the line defining {@code key}. */
+        static void remove(List<String> lines, String key, List<String> details) {
+            int i = indexOf(lines, key);
+            if (i >= 0) {
+                lines.remove(i);
+                details.add("removed " + key + " (no wrapper jar any more)");
+            }
+        }
+    }
+
+    /** Reports core extensions whose Maven 4 compatibility must be checked by hand. */
+    static final class ExtensionsReviewRule implements Rule {
+        static final String PATH = ".mvn/extensions.xml";
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "core-extensions-review",
+                    "Report core extensions (.mvn/extensions.xml) for a manual Maven 4"
+                            + " compatibility check",
+                    Category.DETECTION,
+                    "Core extensions hook into Maven internals that changed in Maven 4; the release"
+                        + " notes ask users to check extension compatibility with the extension"
+                        + " developers. There is no authoritative compatibility list, so they are"
+                        + " reported rather than changed.",
+                    List.of(Src.RELEASE_NOTES + " (Upgrading from Maven 3)"));
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            Optional<String> text = state.text(PATH);
+            if (text.isEmpty()) {
+                return List.of();
+            }
+            XmlDocument doc = XmlDocument.parse(text.get(), PATH);
+            List<Finding> findings = new ArrayList<>();
+            for (XmlElement ext : doc.root().children("extension")) {
+                findings.add(
+                        new Finding(
+                                info().id(),
+                                Severity.WARNING,
+                                PATH,
+                                "core extension "
+                                        + ext.childText("groupId").orElse("?")
+                                        + ":"
+                                        + ext.childText("artifactId").orElse("?")
+                                        + ":"
+                                        + ext.childText("version").orElse("?")
+                                        + " - check that this version supports Maven "
+                                        + Target.MAVEN_VERSION));
+            }
+            return findings;
+        }
+    }
+
+    /** Raises the Java version of GitHub Actions setup steps that run the Maven build. */
+    static final class CiJavaVersionRule implements Rule {
+        private static final Pattern JAVA_VERSION =
+                Pattern.compile(
+                        "^(\\s*(?:-\\s+)?java-version:\\s*)(['\"]?)"
+                                + "(\\d+(?:\\.\\d+)?)(['\"]?)(\\s*(?:#.*)?)$");
+        private static final Pattern JAVA_MATRIX =
+                Pattern.compile("(?m)^\\s*(java|jdk|java-version)\\s*:\\s*\\[");
+        private static final Pattern RUNS_MAVEN =
+                Pattern.compile("(?m)(^|[\\s;&|(])(\\./)?(mvnw|mvn)(\\.cmd)?(\\s|$)");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "ci-java-version",
+                    "Raise java-version in GitHub Actions workflows that run Maven to the required"
+                            + " build JDK",
+                    Category.ERROR_FIX,
+                    "Maven 4 refuses to start on Java < 17 ('Error: Apache Maven 4.x requires Java"
+                        + " 17 or newer to run.'), and plugins or the compile release may need"
+                        + " more. A literal java-version below the requirement in a workflow that"
+                        + " invokes mvn/mvnw is raised to the required build JDK; the compile"
+                        + " target of the project is unaffected. Matrix definitions are reported,"
+                        + " not changed.",
+                    List.of(
+                            "Maven 4.0.0-rc-7 source: apache-maven/src/assembly/maven/bin/mvn (Java"
+                                    + " check)",
+                            Src.GUIDE + "#Upgrade_build_environment_to_support_Java_17",
+                            "https://github.com/actions/setup-java#usage"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            int required = state.java().buildJdk();
+            List<Change> changes = new ArrayList<>();
+            for (String path : CiFiles.workflows(state)) {
+                FileContent file = state.file(path).orElseThrow();
+                List<String> details = new ArrayList<>();
+                String text = raiseJavaVersions(file.text(), required, details);
+                if (RUNS_MAVEN.matcher(file.text()).find() && !details.isEmpty()) {
+                    changes.add(
+                            Change.of(path, file.withText(text), info().title(), details)
+                                    .preventing(
+                                            "'Error: Apache Maven 4.x requires Java 17 or newer to"
+                                                    + " run.' (or a plugin/compile-release JDK"
+                                                    + " mismatch): the migrated build needs Java "
+                                                    + required));
+                }
+            }
+            return changes;
+        }
+
+        /** Raises every literal java-version below {@code required}; line endings are kept. */
+        private static String raiseJavaVersions(String text, int required, List<String> details) {
+            StringBuilder out = new StringBuilder();
+            for (String line : text.split("(?<=\n)", -1)) {
+                String body = line.replaceAll("\r?\n$", "");
+                Matcher m = JAVA_VERSION.matcher(body);
+                Optional<Integer> feature =
+                        m.matches() ? JavaVersions.feature(m.group(3)) : Optional.empty();
+                if (feature.isPresent() && feature.get() < required) {
+                    out.append(m.group(1)).append(m.group(2)).append(required).append(m.group(4));
+                    out.append(m.group(5)).append(line.substring(body.length()));
+                    details.add("java-version " + m.group(3) + " -> " + required);
+                } else {
+                    out.append(line);
+                }
+            }
+            return out.toString();
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            for (String path : CiFiles.workflows(state)) {
+                String text = state.text(path).orElse("");
+                if (RUNS_MAVEN.matcher(text).find() && JAVA_MATRIX.matcher(text).find()) {
+                    findings.add(
+                            new Finding(
+                                    info().id(),
+                                    Severity.WARNING,
+                                    path,
+                                    "Java version matrix found; make sure every entry that runs the"
+                                            + " build is >= "
+                                            + state.java().buildJdk()
+                                            + " (the compile target can stay lower)"));
+                }
+            }
+            return findings;
+        }
+    }
+
+    /** Locates CI and environment files. */
+    static final class CiFiles {
+        /** File names (any directory) of build-environment files that may pin versions. */
+        private static final Set<String> ENVIRONMENT_FILE_NAMES =
+                Set.of(
+                        "Jenkinsfile",
+                        ".gitlab-ci.yml",
+                        ".travis.yml",
+                        "azure-pipelines.yml",
+                        "bitbucket-pipelines.yml",
+                        ".sdkmanrc",
+                        ".java-version",
+                        ".tool-versions");
+
+        private CiFiles() {}
+
+        /** Returns GitHub Actions workflow files. */
+        static List<String> workflows(ProjectState state) {
+            return state.files().keySet().stream()
+                    .filter(p ->
+                            p.startsWith(".github/workflows/")
+                                    && (p.endsWith(".yml") || p.endsWith(".yaml")))
+                    .toList();
+        }
+
+        /** Returns other build-environment files that may pin Maven or Java versions. */
+        static List<String> others(ProjectState state) {
+            return state.files().keySet().stream().filter(CiFiles::isEnvironmentFile).toList();
+        }
+
+        private static boolean isEnvironmentFile(String path) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            return name.startsWith("Dockerfile")
+                    || ENVIRONMENT_FILE_NAMES.contains(name)
+                    || ".circleci/config.yml".equals(path);
+        }
+    }
+
+    /** Reports CI/environment files that build with a system Maven 3 or an old JDK. */
+    static final class CiEnvironmentReviewRule implements Rule {
+        private static final Pattern SYSTEM_MVN =
+                Pattern.compile("(?m)(^|[\\s;&|(\"'])mvn(\\.cmd)?\\s");
+        private static final Pattern MAVEN3_IMAGE = Pattern.compile("(?im)\\bmaven:3[.\\w-]*");
+        private static final Pattern OLD_JDK =
+                Pattern.compile(
+                        "(?i)(jdk|java|temurin|openjdk|corretto|zulu)[-:="
+                                + " ]?(?:1\\.)?(6|7|8|9|10|11|12|13|14|15|16)\\b");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "ci-environment-review",
+                    "Report CI and environment files that run a system Maven 3 or an old JDK",
+                    Category.DETECTION,
+                    "Builds started with a plain 'mvn' use whatever Maven the machine has (Maven 3"
+                        + " cannot read model 4.1.0), and container images or SDK pins may provide"
+                        + " Java < 17. There is no safe automatic mapping for these files (image"
+                        + " tags, tool names), so they are reported. Using ./mvnw makes the Maven"
+                        + " version follow the project.",
+                    List.of(
+                            Src.GUIDE + "#Install_and_use_Maven_4",
+                            Src.GUIDE + "#Upgrade_build_environment_to_support_Java_17"));
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            List<String> files = new ArrayList<>(CiFiles.workflows(state));
+            files.addAll(CiFiles.others(state));
+            for (String path : files) {
+                String text = state.text(path).orElse("");
+                if (SYSTEM_MVN.matcher(text).find()) {
+                    findings.add(
+                            new Finding(
+                                    info().id(),
+                                    Severity.WARNING,
+                                    path,
+                                    "runs 'mvn' (system Maven): use ./mvnw or install Maven "
+                                            + Target.MAVEN_VERSION));
+                }
+                if (MAVEN3_IMAGE.matcher(text).find()) {
+                    findings.add(
+                            new Finding(
+                                    info().id(),
+                                    Severity.WARNING,
+                                    path,
+                                    "uses a Maven 3 container image; switch to a Maven "
+                                            + Target.MAVEN_VERSION
+                                            + " image or ./mvnw"));
+                }
+                Matcher jdk = OLD_JDK.matcher(text);
+                if (!path.startsWith(".github/workflows/") && jdk.find()) {
+                    findings.add(
+                            new Finding(
+                                    info().id(),
+                                    Severity.WARNING,
+                                    path,
+                                    "seems to select an old JDK ('"
+                                            + jdk.group()
+                                            + "'); the build needs Java "
+                                            + state.java().buildJdk()));
+                }
+            }
+            return findings;
+        }
+    }
+
+    /** Reports Java sources that use APIs removed from the JDK the build now needs. */
+    static final class RemovedJdkApisRule implements Rule {
+        private static final Pattern REMOVED_IMPORT =
+                Pattern.compile(
+                        "(?m)^\\s*import\\s+(static\\s+)?(javax\\.xml\\.bind|javax\\.xml\\.ws|javax\\.jws|javax\\.activation|javax\\.xml\\.soap"
+                            + "|javax\\.annotation\\.(PostConstruct|PreDestroy|Generated|Resource|Resources)\\b|org\\.omg\\.|javax\\.rmi\\.CORBA|sun\\.misc\\.BASE64)[\\w.*]*");
+        private static final List<String> PROVIDERS =
+                List.of(
+                        "jaxb",
+                        "jaxws",
+                        "jax-ws",
+                        "activation",
+                        "annotation-api",
+                        "saaj",
+                        "jws",
+                        "corba",
+                        "javaee-api",
+                        "jakarta");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "removed-jdk-apis",
+                    "Report sources that use Java EE/CORBA APIs removed from the JDK the build now"
+                            + " runs on",
+                    Category.DETECTION,
+                    "Projects that targeted Java <= 10 were often built on JDK 8, where"
+                        + " javax.xml.bind, javax.annotation, CORBA etc. were part of the JDK."
+                        + " Maven 4 forces a JDK >= 17 (JEP 320 removed these modules in JDK 11)."
+                        + " Fixing it means adding dependencies, which changes the artifact, so it"
+                        + " is reported.",
+                    List.of("https://openjdk.org/jeps/320", Src.HISTORY));
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            PomIndex index = state.poms();
+            boolean oldTarget =
+                    index.all().stream()
+                            .anyMatch(p ->
+                                    CompileLevel.find(p).stream()
+                                            .anyMatch(l ->
+                                                    JavaVersions.feature(
+                                                                    index.properties(p)
+                                                                            .resolve(l.value()))
+                                                            .map(f -> f <= 10)
+                                                            .orElse(false)));
+            if (!oldTarget) {
+                return List.of();
+            }
+            boolean provided =
+                    index.all().stream()
+                            .flatMap(p -> p.dependencyContainers().stream())
+                            .flatMap(c -> c.children("dependency").stream())
+                            .map(d -> d.childText("artifactId").orElse(""))
+                            .anyMatch(a -> PROVIDERS.stream().anyMatch(a::contains));
+            List<String> hits = new ArrayList<>();
+            for (String path : state.paths()) {
+                if (path.endsWith(".java") && path.contains("src/") && hits.size() < 5) {
+                    state.readOther(path)
+                            .filter(t -> REMOVED_IMPORT.matcher(t).find())
+                            .ifPresent(t -> hits.add(path));
+                }
+            }
+            if (hits.isEmpty() || provided) {
+                return List.of();
+            }
+            return List.of(
+                    new Finding(
+                            info().id(),
+                            Severity.WARNING,
+                            hits.get(0),
+                            "sources import APIs removed in JDK 11 (e.g. "
+                                    + hits
+                                    + "); on JDK "
+                                    + state.java().buildJdk()
+                                    + " add the corresponding dependencies (e.g."
+                                    + " jakarta.xml.bind-api) or migrate"));
+        }
+    }
+
+    /** Reports POM constructs Maven 4 warns about and that need a human decision. */
+    static final class PomReviewRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "pom-review",
+                    "Report POM constructs Maven 4 warns about that need a manual decision",
+                    Category.DETECTION,
+                    "System-scoped dependencies are deprecated (warning); importing a BOM built in"
+                        + " the same reactor triggers a warning; subproject paths with ${...} are"
+                        + " validated before interpolation. Each needs a decision that changes the"
+                        + " build (new coordinates, a published BOM, fixed paths).",
+                    List.of(
+                            Src.VALIDATOR + " (system scope)",
+                            Src.WHATS_NEW + "#New_packaging_type.3A_bom",
+                            Src.MVNUP
+                                    + "CompatibilityFixStrategy.java"
+                                    + " (warnAboutPropertyInterpolatedModulePaths)",
+                            Src.RELEASE_NOTES + " (MNG-8450)"));
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            PomIndex index = state.poms();
+            for (Pom pom : index.all()) {
+                PropertyResolver props = index.properties(pom);
+                for (XmlElement container : pom.dependencyContainers()) {
+                    for (XmlElement dep : container.children("dependency")) {
+                        dependencyFinding(index, pom, props, dep).ifPresent(findings::add);
+                    }
+                }
+                for (XmlElement module : pom.moduleEntries()) {
+                    if (module.text().contains("${")) {
+                        findings.add(
+                                warning(
+                                        pom.path(),
+                                        "subproject path '"
+                                                + module.text()
+                                                + "' contains an expression; Maven 4 resolves paths"
+                                                + " before profiles can set it"));
+                    }
+                }
+                findings.addAll(suggestions(index, pom));
+            }
+            return findings;
+        }
+
+        /** Reports a system-scoped dependency or a BOM imported from the same build. */
+        private Optional<Finding> dependencyFinding(
+                PomIndex index, Pom pom, PropertyResolver props, XmlElement dep) {
+            String scope = dep.childText("scope").orElse("");
+            String ga =
+                    dep.childText("groupId").orElse("?")
+                            + ":"
+                            + dep.childText("artifactId").orElse("?");
+            if ("system".equals(scope)) {
+                return Optional.of(
+                        warning(
+                                pom.path(),
+                                "dependency "
+                                        + ga
+                                        + " uses the deprecated 'system' scope; install it into a"
+                                        + " repository instead"));
+            }
+            if ("import".equals(scope)
+                    && ReactorDeps.target(index, props, withoutScope(dep)).isPresent()) {
+                return Optional.of(
+                        warning(
+                                pom.path(),
+                                "imports BOM "
+                                        + ga
+                                        + " from the same build; Maven 4 warns and may fail in the"
+                                        + " future - publish and import it separately"));
+            }
+            return Optional.empty();
+        }
+
+        /** Optional Maven 4 features that need a human decision, reported as information. */
+        private List<Finding> suggestions(PomIndex index, Pom pom) {
+            List<Finding> findings = new ArrayList<>();
+            boolean onlyManagement =
+                    pom.project().child("dependencyManagement").isPresent()
+                            && pom.project().child("dependencies").isEmpty()
+                            && pom.project().child("build").isEmpty()
+                            && pom.moduleEntries().isEmpty();
+            if ("pom".equals(pom.packaging())
+                    && onlyManagement
+                    && ManagedReactorDependenciesRule.isBomLike(index, pom)) {
+                findings.add(
+                        new Finding(
+                                info().id(),
+                                Severity.INFO,
+                                pom.path(),
+                                "looks like a BOM: Maven 4 offers <packaging>bom</packaging>, which"
+                                    + " publishes a flattened consumer POM without parent and"
+                                    + " properties; not applied automatically because it changes"
+                                    + " the published POM"));
+            }
+            boolean directoryHack =
+                    pom.plugins().stream()
+                            .anyMatch(p -> "directory-maven-plugin".equals(p.artifactId()));
+            if (directoryHack) {
+                findings.add(
+                        new Finding(
+                                info().id(),
+                                Severity.INFO,
+                                pom.path(),
+                                "directory-maven-plugin is typically used to find the project root;"
+                                        + " Maven 4 provides ${project.rootDirectory} /"
+                                        + " ${session.rootDirectory} instead"));
+            }
+            return findings;
+        }
+
+        private static XmlElement withoutScope(XmlElement dependency) {
+            return XmlDocument.parse(
+                            dependency.source().replaceAll("<scope>\\s*import\\s*</scope>", ""),
+                            "dependency")
+                    .root();
+        }
+    }
+
+    // =============================================================================================
+    // 4e. RULES - consequences of Maven 4's new super POM
+    // =============================================================================================
+
+    /** Facts about the Maven 3.9 and Maven 4 super POMs. */
+    static final class SuperPom {
+        /**
+         * Plugin versions managed by the Maven 3.9.x super POM (identical in 3.9.11 and 3.9.16,
+         * maven-model-builder pom-4.0.0.xml) that Maven 4.0.0-rc-7's super POM no longer manages.
+         */
+        static final Map<String, String> MAVEN3_MANAGED_PLUGINS =
+                Map.of(
+                        PluginRef.DEFAULT_GROUP + ":maven-antrun-plugin", "3.1.0",
+                        PluginRef.DEFAULT_GROUP + ":maven-assembly-plugin", "3.7.1",
+                        PluginRef.DEFAULT_GROUP + ":maven-dependency-plugin", "3.7.0",
+                        PluginRef.DEFAULT_GROUP + ":maven-release-plugin", "3.0.1");
+
+        /** Properties defined by Maven 4.0.0-rc-7's super POM (pom-4.0.0.xml and pom-4.1.0.xml). */
+        static final Map<String, String> MAVEN4_PROPERTIES =
+                Map.of(
+                        "project.build.sourceEncoding", "UTF-8",
+                        "project.reporting.outputEncoding", "UTF-8",
+                        "project.build.outputTimestamp", "1980-02-01T00:00:00Z");
+
+        static final String SOURCE_M4 =
+                "Maven 4.0.0-rc-7 source:"
+                        + " impl/maven-impl/src/main/resources/org/apache/maven/model/pom-4.1.0.xml"
+                        + " (super POM)";
+        static final String SOURCE_M3 =
+                "Maven 3.9.11 and 3.9.16:"
+                        + " maven-model-builder-<version>.jar!/org/apache/maven/model/pom-4.0.0.xml"
+                        + " (super POM)";
+
+        private SuperPom() {}
+    }
+
+    /** Pins plugin versions that only the Maven 3 super POM provided. */
+    static final class SuperPomPluginVersionsRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "super-pom-plugin-versions",
+                    "Pin plugin versions the Maven 3 super POM used to provide (antrun, assembly,"
+                            + " dependency, release)",
+                    Category.REQUIRED,
+                    "Maven 3.9's super POM managed maven-antrun/assembly/dependency/release-plugin"
+                        + " versions; Maven 4's super POM manages none, so a declaration without"
+                        + " version now triggers the warning \"'build.plugins.plugin.version' ..."
+                        + " is missing\" and resolves whatever version is newest. The version Maven"
+                        + " 3.9 used is pinned in pluginManagement of the topmost project POM,"
+                        + " which keeps the build exactly as it was. Skipped when a parent (local"
+                        + " or external) manages the version.",
+                    List.of(
+                            SuperPom.SOURCE_M3,
+                            SuperPom.SOURCE_M4,
+                            Src.VALIDATOR + " (validate20PluginVersion)"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            Map<String, Map<String, String>> pinsByTop = new LinkedHashMap<>();
+            for (Pom pom : index.all()) {
+                for (PluginRef plugin : pom.plugins()) {
+                    String version = SuperPom.MAVEN3_MANAGED_PLUGINS.get(plugin.key());
+                    if (version == null
+                            || plugin.managed()
+                            || plugin.versionElement().isPresent()
+                            || managedSomewhere(index, pom, plugin.key())
+                            || index.missingExternalParent(pom).isPresent()) {
+                        continue;
+                    }
+                    pinsByTop
+                            .computeIfAbsent(index.localTop(pom).path(), k -> new TreeMap<>())
+                            .put(plugin.key(), version);
+                }
+            }
+            EditSet set = new EditSet();
+            for (Map.Entry<String, Map<String, String>> e : pinsByTop.entrySet()) {
+                PluginPins.pin(
+                        index.get(e.getKey()).orElseThrow(),
+                        e.getValue(),
+                        set,
+                        "the version Maven 3.9's super POM provided");
+            }
+            return set.changes(info().title());
+        }
+
+        private static boolean managedSomewhere(PomIndex index, Pom pom, String key) {
+            return PluginPins.versionedInHierarchy(index, pom, key);
+        }
+    }
+
+    /** Pins plugin versions in pluginManagement of a project's topmost POM. */
+    static final class PluginPins {
+        private PluginPins() {}
+
+        /**
+         * Adds {@code <plugin>} entries with versions to {@code build/pluginManagement/plugins} of
+         * {@code top} (or a version to an existing, unversioned entry). Records one detail line per
+         * plugin with the given reason.
+         */
+        static void pin(Pom top, Map<String, String> pins, EditSet set, String reason) {
+            PomEditor editor = set.of(top);
+            List<XmlSnippet> snippets = new ArrayList<>();
+            for (Map.Entry<String, String> pin : pins.entrySet()) {
+                String groupId = pin.getKey().substring(0, pin.getKey().indexOf(':'));
+                String artifactId = pin.getKey().substring(pin.getKey().indexOf(':') + 1);
+                Optional<XmlElement> unversioned =
+                        PomSections.pluginIn(
+                                top, List.of("build", "pluginManagement", "plugins"), pin.getKey());
+                if (unversioned.isPresent()) {
+                    XmlEdit.insertChild(
+                            editor.edits(),
+                            unversioned.get(),
+                            XmlSnippet.text("version", pin.getValue()),
+                            unversioned
+                                    .get()
+                                    .child("artifactId")
+                                    .map(Position::after)
+                                    .orElse(Position.last()));
+                } else {
+                    snippets.add(PomSections.pluginSnippet(groupId, artifactId, pin.getValue()));
+                }
+                editor.note(artifactId + ": pinned " + pin.getValue() + " (" + reason + ")");
+                editor.key("plugin:" + pin.getKey());
+                editor.key("pluginManagement:" + pin.getKey());
+            }
+            if (!snippets.isEmpty()) {
+                PomSections.addChildren(
+                        editor,
+                        top.project(),
+                        List.of("build", "pluginManagement", "plugins"),
+                        snippets);
+            }
+        }
+
+        /**
+         * Returns whether the plugin's version is set by the POM, a local ancestor or an external
+         * ancestor.
+         */
+        static boolean versionedInHierarchy(PomIndex index, Pom pom, String key) {
+            List<Pom> chain = new ArrayList<>(List.of(pom));
+            chain.addAll(index.localAncestors(pom));
+            boolean local =
+                    chain.stream()
+                            .anyMatch(p ->
+                                    p.plugins().stream()
+                                            .anyMatch(pl ->
+                                                    pl.key().equals(key)
+                                                            && pl.versionElement().isPresent()));
+            boolean external =
+                    index.externalChain(pom).stream()
+                            .anyMatch(ext ->
+                                    PluginVersionsRule.externalDeclarations(ext).stream()
+                                            .anyMatch(pl ->
+                                                    pl.key().equals(key)
+                                                            && pl.version().isPresent()));
+            return local || external;
+        }
+    }
+
+    /** Locks the versions of lifecycle plugins the project leaves to Maven's defaults. */
+    static final class LifecyclePluginVersionsRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "lifecycle-plugin-versions",
+                    "Lock versions of default lifecycle plugins (Maven 4 warns about unlocked"
+                            + " ones)",
+                    Category.REQUIRED,
+                    "Maven 4 warns 'Version not locked for default bindings plugins [...], you"
+                        + " should define versions in pluginManagement' (MNG-6562) for every"
+                        + " lifecycle plugin whose version comes from its built-in defaults; Maven"
+                        + " 3 did not. The versions pinned are exactly the defaults Maven "
+                            + Target.MAVEN_VERSION
+                            + " uses for an unpinned plugin, so the build behaves exactly as an"
+                            + " unpinned Maven 4 build; the pin only locks them. They go into"
+                            + " pluginManagement of the topmost project POM. Skipped for plugins"
+                            + " whose version a POM or parent already sets, and when an external"
+                            + " parent cannot be read.",
+                    List.of(
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-core/src/main/java/org/apache/maven/lifecycle/internal/builder/BuilderCommon.java"
+                                + " (MNG-6562)",
+                            "Maven 4.0.0-rc-7 source: impl/maven-core/pom.xml (lifecycle.* default"
+                                    + " plugin versions)",
+                            "Maven 4.0.0-rc-7 source:"
+                                + " impl/maven-core/src/main/java/org/apache/maven/lifecycle/providers/packaging/"));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            Map<String, Map<String, String>> pinsByTop = new LinkedHashMap<>();
+            for (Pom pom : index.all()) {
+                if (index.missingExternalParent(pom).isPresent()) {
+                    continue;
+                }
+                for (String key : PluginCatalog.lifecyclePlugins(pom.packaging())) {
+                    String version = PluginCatalog.MAVEN4_DEFAULT_VERSIONS.get(key);
+                    if (version != null && !PluginPins.versionedInHierarchy(index, pom, key)) {
+                        pinsByTop
+                                .computeIfAbsent(index.localTop(pom).path(), k -> new TreeMap<>())
+                                .put(key, version);
+                    }
+                }
+            }
+            EditSet set = new EditSet();
+            for (Map.Entry<String, Map<String, String>> e : pinsByTop.entrySet()) {
+                PluginPins.pin(
+                        index.get(e.getKey()).orElseThrow(),
+                        e.getValue(),
+                        set,
+                        "Maven " + Target.MAVEN_VERSION + " default, now locked");
+            }
+            return set.changes(info().title());
+        }
+    }
+
+    /** Removes encoding properties that only repeat Maven 4's super POM defaults. */
+    static final class DefaultPropertiesRule implements Rule {
+        private static final List<String> NAMES =
+                List.of("project.build.sourceEncoding", "project.reporting.outputEncoding");
+
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "redundant-default-properties",
+                    "Remove project.build.sourceEncoding / project.reporting.outputEncoding = UTF-8"
+                            + " (Maven 4 default)",
+                    Category.CLEANUP,
+                    "Maven 4's super POM defines both properties as UTF-8. A project-level"
+                        + " definition with the same value is redundant, provided no parent (local"
+                        + " or external) defines another value that the property would otherwise"
+                        + " override. Expressions such as ${project.build.sourceEncoding} keep"
+                        + " resolving to UTF-8.",
+                    List.of(SuperPom.SOURCE_M4));
+        }
+
+        @Override
+        public List<Change> apply(ProjectState state) {
+            PomIndex index = state.poms();
+            EditSet set = new EditSet();
+            for (Pom pom : index.all()) {
+                Optional<XmlElement> props = pom.project().child("properties");
+                if (props.isEmpty() || index.missingExternalParent(pom).isPresent()) {
+                    continue;
+                }
+                for (String name : NAMES) {
+                    Optional<XmlElement> element =
+                            props.get().child(name).filter(e -> "UTF-8".equalsIgnoreCase(e.text()));
+                    if (element.isPresent()
+                            && inheritedValue(index, pom, name)
+                                    .map("UTF-8"::equalsIgnoreCase)
+                                    .orElse(true)) {
+                        set.of(pom)
+                                .remove(
+                                        element.get(),
+                                        "removed " + name + "=UTF-8 (Maven 4 super POM default)");
+                    }
+                }
+            }
+            return set.changes(info().title());
+        }
+
+        /** Returns the value a POM would inherit for a property without its own definition. */
+        private static Optional<String> inheritedValue(PomIndex index, Pom pom, String name) {
+            for (Pom ancestor : index.localAncestors(pom)) {
+                Optional<String> v = Optional.ofNullable(ancestor.properties().get(name));
+                if (v.isPresent()) {
+                    return v;
+                }
+            }
+            for (ExternalPom ext : index.externalChain(pom)) {
+                Optional<String> v =
+                        ext.doc().root().child("properties", name).map(XmlElement::text);
+                if (v.isPresent()) {
+                    return v;
+                }
+            }
+            return Optional.empty();
+        }
+    }
+
+    /** Reports reliance on super-POM features Maven 4 removed or added. */
+    static final class SuperPomReviewRule implements Rule {
+        @Override
+        public RuleInfo info() {
+            return new RuleInfo(
+                    "super-pom-review",
+                    "Report reliance on the removed 'release-profile' and on the new"
+                            + " resources-filtered directories",
+                    Category.DETECTION,
+                    "Maven 3.9's super POM had a 'release-profile' (activated by"
+                        + " -DperformRelease=true) that attached source and javadoc JARs; Maven 4's"
+                        + " super POM has none. The 4.1.0 super POM adds"
+                        + " src/main/resources-filtered and src/test/resources-filtered (filtered)"
+                        + " as default resource directories. Both change what a build produces, so"
+                        + " they are reported.",
+                    List.of(SuperPom.SOURCE_M3, SuperPom.SOURCE_M4));
+        }
+
+        @Override
+        public List<Finding> detect(ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            for (Map.Entry<String, FileContent> file : state.files().entrySet()) {
+                if (file.getValue().text().contains("performRelease")) {
+                    findings.add(
+                            warning(
+                                    file.getKey(),
+                                    "uses performRelease: Maven 4 has no super-POM"
+                                        + " 'release-profile'; attach sources/javadoc with explicit"
+                                        + " maven-source-plugin/maven-javadoc-plugin executions"));
+                }
+            }
+            for (Pom pom : state.poms().all()) {
+                if (pom.plugins().stream().anyMatch(SuperPomReviewRule::usesReleaseProfile)) {
+                    findings.add(
+                            warning(
+                                    pom.path(),
+                                    "maven-release-plugin useReleaseProfile=true relies on the"
+                                        + " super-POM 'release-profile', which Maven 4 removed"));
+                }
+                findings.addAll(filteredResourceDirectories(state, pom));
+            }
+            return findings;
+        }
+
+        private static boolean usesReleaseProfile(PluginRef plugin) {
+            return "maven-release-plugin".equals(plugin.artifactId())
+                    && PomSections.configurations(plugin.element()).stream()
+                            .anyMatch(c ->
+                                    c.childText("useReleaseProfile")
+                                            .map("true"::equals)
+                                            .orElse(false));
+        }
+
+        /**
+         * Reports src/(main|test)/resources-filtered directories the 4.1.0 super POM now filters.
+         */
+        private List<Finding> filteredResourceDirectories(ProjectState state, Pom pom) {
+            List<Finding> findings = new ArrayList<>();
+            for (String dir :
+                    List.of("src/main/resources-filtered", "src/test/resources-filtered")) {
+                String path = pom.directory().isEmpty() ? dir : pom.directory() + "/" + dir;
+                String declaration = dir.contains("test") ? "testResources" : "resources";
+                boolean declaresResources = pom.project().child("build", declaration).isPresent();
+                if (state.directoryExists(path) && !declaresResources) {
+                    findings.add(
+                            warning(
+                                    pom.path(),
+                                    path
+                                            + " exists: Maven 4 (model 4.1.0) now processes"
+                                            + " it as a filtered resource directory by default"));
+                }
+            }
+            return findings;
+        }
+    }
+
+    // =============================================================================================
+    // 4f. RULE DATA - plugin catalog used by the plugin rules and the Java requirement analysis
+    // =============================================================================================
+
+    /**
+     * A plugin version that is required for Maven 4.
+     *
+     * @param groupId plugin groupId
+     * @param artifactId plugin artifactId
+     * @param minVersion lowest version that works with Maven 4 (mvnup's curated minimum)
+     * @param latestPreRelease for plugins with a 4.x pre-release line: the pre-release that works
+     *     with Maven 4.0.0-rc-7 (older 4.0.0-* pre-releases are compiled against an outdated API)
+     * @param reason why older versions fail with Maven 4
+     */
+    record PluginUpgrade(
+            String groupId,
+            String artifactId,
+            String minVersion,
+            Optional<String> latestPreRelease,
+            String reason) {
+
+        /** Returns {@code groupId:artifactId}. */
+        String key() {
+            return groupId + ":" + artifactId;
+        }
+
+        /**
+         * Returns the version to upgrade to, or empty if {@code current} is fine. A 4.0.0-*
+         * pre-release is moved to {@code latestPreRelease} if the plugin has one, else to the
+         * stable {@code minVersion} (mvnup PluginUpgradeStrategy.isMaven4PreRelease, 4.0.0-rc-7).
+         */
+        Optional<String> upgradeFor(String current) {
+            MavenVersion version = MavenVersion.parse(current);
+            if (current.startsWith("4.0.0-")) {
+                if (latestPreRelease.isPresent()) {
+                    return version.isBefore(latestPreRelease.get())
+                            ? latestPreRelease
+                            : Optional.empty();
+                }
+                return Optional.of(minVersion);
+            }
+            return version.isBefore(minVersion) ? Optional.of(minVersion) : Optional.empty();
+        }
+    }
+
+    /**
+     * The Java version a plugin needs from a given version on.
+     *
+     * @param key {@code groupId:artifactId}
+     * @param fromVersion first version with this requirement
+     * @param java required Java feature version
+     * @param evidence where the requirement comes from
+     */
+    record PluginJava(String key, String fromVersion, int java, String evidence) {}
+
+    /** Curated plugin data. Each entry cites its evidence; see SOURCES.md. */
+    static final class PluginCatalog {
+        private static final String APACHE = PluginRef.DEFAULT_GROUP;
+        private static final String GENERIC =
+                "fails with Maven 4 (listed in mvnup PluginUpgradeStrategy, Maven 4.0.0-rc-7)";
+
+        /**
+         * Minimum plugin versions for Maven 4. Source: the PLUGIN_UPGRADES list of mvnup's
+         * PluginUpgradeStrategy at tag maven-4.0.0-rc-7 (impl/maven-cli/.../mvnup/goals/
+         * PluginUpgradeStrategy.java). maven-toolchains-plugin is omitted on purpose: mvnup only
+         * needs it for its select-jdk-toolchain strategy, which this script does not use.
+         */
+        static final List<PluginUpgrade> UPGRADES =
+                List.of(
+                        upgrade(
+                                APACHE,
+                                "maven-compiler-plugin",
+                                "3.11.0",
+                                "4.0.0-beta-4",
+                                "versions before 3.11 cannot find the Error Prone plug-in under"
+                                        + " Maven 4 class loading"),
+                        upgrade("org.codehaus.mojo", "exec-maven-plugin", "3.5.0", null, GENERIC),
+                        upgrade(APACHE, "maven-enforcer-plugin", "3.5.0", null, GENERIC),
+                        upgrade(
+                                "org.codehaus.mojo",
+                                "flatten-maven-plugin",
+                                "1.2.7",
+                                null,
+                                GENERIC),
+                        upgrade(APACHE, "maven-shade-plugin", "3.5.0", null, GENERIC),
+                        upgrade(APACHE, "maven-remote-resources-plugin", "3.0.0", null, GENERIC),
+                        upgrade(APACHE, "maven-surefire-plugin", "3.5.2", null, GENERIC),
+                        upgrade(APACHE, "maven-failsafe-plugin", "3.5.2", null, GENERIC),
+                        upgrade(APACHE, "maven-surefire-report-plugin", "3.5.2", null, GENERIC),
+                        upgrade(
+                                "net.alchim31.maven",
+                                "scala-maven-plugin",
+                                "4.9.5",
+                                null,
+                                "versions before 4.9.5 call add() on immutable lists returned by"
+                                        + " the Maven 4 API"),
+                        upgrade(
+                                APACHE,
+                                "maven-resources-plugin",
+                                "3.3.1",
+                                null,
+                                "4.0.0-beta-1 fails at runtime (NoSuchMethodError:"
+                                    + " ProjectManager.getResources); 3.3.1 is the stable minimum"),
+                        upgrade(
+                                APACHE,
+                                "maven-jar-plugin",
+                                "3.4.1",
+                                "4.0.0-beta-1",
+                                "older versions fail with Maven 4 and 4.0.0 pre-releases use"
+                                    + " outdated Maven 4 API signatures; 3.4.2+ has"
+                                    + " SOURCE_DATE_EPOCH and module-name regressions, so 3.4.1 is"
+                                    + " chosen"),
+                        upgrade(
+                                APACHE,
+                                "maven-install-plugin",
+                                "3.1.4",
+                                "4.0.0-beta-2",
+                                "older versions fail with Maven 4 and 4.0.0 pre-releases use"
+                                        + " outdated Maven 4 API signatures"),
+                        upgrade(
+                                APACHE,
+                                "maven-deploy-plugin",
+                                "3.1.4",
+                                "4.0.0-beta-2",
+                                "older versions fail with Maven 4 and 4.0.0 pre-releases use"
+                                        + " outdated Maven 4 API signatures"),
+                        upgrade(
+                                APACHE,
+                                "maven-clean-plugin",
+                                "3.5.0",
+                                "4.0.0-beta-2",
+                                "older versions fail with Maven 4 and 4.0.0 pre-releases use"
+                                        + " outdated Maven 4 API signatures"),
+                        upgrade(
+                                "org.codehaus.mojo",
+                                "jaxb2-maven-plugin",
+                                "3.2.0",
+                                null,
+                                "versions before 3.2.0 depend on jaxb-parent:3.0.0, whose invalid"
+                                        + " XML Maven 4 rejects"),
+                        upgrade(
+                                "io.quarkus",
+                                "quarkus-maven-plugin",
+                                "3.26.0",
+                                null,
+                                "Maven 4 compatibility (Aether API changes)"),
+                        upgrade(
+                                "io.quarkus.platform",
+                                "quarkus-maven-plugin",
+                                "3.26.0",
+                                null,
+                                "Maven 4 compatibility (Aether API changes)"),
+                        upgrade(
+                                "org.codehaus.gmavenplus",
+                                "gmavenplus-plugin",
+                                "4.2.0",
+                                null,
+                                "versions before 4.2.0 mutate immutable lists returned by the Maven"
+                                        + " 4 API"),
+                        upgrade(
+                                APACHE,
+                                "maven-war-plugin",
+                                "3.4.0",
+                                null,
+                                "older versions use XStream reflection on Properties.defaults,"
+                                        + " blocked on JDK 17+"),
+                        upgrade(
+                                APACHE,
+                                "maven-ear-plugin",
+                                "3.4.0",
+                                null,
+                                "older versions use plexus-archiver reflection blocked on JDK 17+"),
+                        upgrade(
+                                "org.apache.felix",
+                                "maven-bundle-plugin",
+                                "5.1.1",
+                                null,
+                                "versions before 5.1.1 use bndlib < 5.1.0 (FELIX-6259),"
+                                        + " ConcurrentModificationException on JDK 17+"),
+                        upgrade(
+                                "biz.aQute.bnd",
+                                "bnd-maven-plugin",
+                                "5.1.0",
+                                null,
+                                "versions before 5.1.0 have the FELIX-6259 collection mutation bug"
+                                        + " on JDK 17+"),
+                        upgrade(APACHE, "maven-checkstyle-plugin", "3.6.0", null, GENERIC));
+
+        /** Plugin dependency minimums (mvnup PLUGIN_DEPENDENCY_UPGRADES, 4.0.0-rc-7). */
+        static final List<PluginUpgrade> DEPENDENCY_UPGRADES =
+                List.of(
+                        upgrade(
+                                "org.codehaus.mojo",
+                                "extra-enforcer-rules",
+                                "1.4",
+                                null,
+                                "versions before 1.4 use a DependencyGraphBuilder API removed in"
+                                        + " Maven 4"));
+
+        /**
+         * Java requirements of plugin versions, read from each plugin's descriptor
+         * (META-INF/maven/plugin.xml requiredJavaVersion) or class-file version. Plugins not listed
+         * need Java 8 or less, below Maven 4's own Java 17 floor.
+         */
+        static final List<PluginJava> JAVA_REQUIREMENTS =
+                List.of(
+                        new PluginJava(
+                                "org.codehaus.mojo:jaxb2-maven-plugin",
+                                "3.2.0",
+                                11,
+                                "plugin.xml requiredJavaVersion 11"),
+                        new PluginJava(
+                                "io.quarkus:quarkus-maven-plugin",
+                                "3.0.0",
+                                17,
+                                "plugin.xml of 3.26.0: requiredJavaVersion 17; Quarkus 3 requires"
+                                        + " Java 17"),
+                        new PluginJava(
+                                "io.quarkus.platform:quarkus-maven-plugin",
+                                "3.0.0",
+                                17,
+                                "plugin.xml of 3.26.0: requiredJavaVersion 17; Quarkus 3 requires"
+                                        + " Java 17"),
+                        new PluginJava(
+                                "org.springframework.boot:spring-boot-maven-plugin",
+                                "3.0.0",
+                                17,
+                                "class files of 3.0.0 are Java 17 (major 61)"),
+                        new PluginJava(
+                                "org.apache.maven.plugins:maven-compiler-plugin",
+                                "4.0.0-beta-1",
+                                17,
+                                "plugin.xml of 4.0.0-beta-4: requiredJavaVersion 17"));
+
+        /**
+         * Default plugin versions of Maven 4.0.0-rc-7's lifecycle (impl/maven-core/pom.xml
+         * lifecycle.* properties). Used by --verify to recognise version changes Maven 4 makes by
+         * itself for plugins the project does not pin.
+         */
+        static final Map<String, String> MAVEN4_DEFAULT_VERSIONS =
+                Map.ofEntries(
+                        Map.entry(APACHE + ":maven-clean-plugin", "3.5.0"),
+                        Map.entry(APACHE + ":maven-compiler-plugin", "3.16.0"),
+                        Map.entry(APACHE + ":maven-deploy-plugin", "3.2.0"),
+                        Map.entry(APACHE + ":maven-ear-plugin", "3.4.0"),
+                        Map.entry(APACHE + ":maven-ejb-plugin", "3.3.0"),
+                        Map.entry(APACHE + ":maven-install-plugin", "3.2.0"),
+                        Map.entry(APACHE + ":maven-jar-plugin", "3.5.1"),
+                        Map.entry(APACHE + ":maven-plugin-plugin", "3.16.0"),
+                        Map.entry(APACHE + ":maven-rar-plugin", "3.1.0"),
+                        Map.entry(APACHE + ":maven-resources-plugin", "3.5.0"),
+                        Map.entry(APACHE + ":maven-site-plugin", "3.22.0"),
+                        Map.entry(APACHE + ":maven-surefire-plugin", "3.6.0"),
+                        Map.entry(APACHE + ":maven-war-plugin", "3.5.1"));
+
+        private PluginCatalog() {}
+
+        private static PluginUpgrade upgrade(
+                String groupId, String artifactId, String min, String preRelease, String reason) {
+            return new PluginUpgrade(
+                    groupId, artifactId, min, Optional.ofNullable(preRelease), reason);
+        }
+
+        /** Returns the upgrade entry for a plugin key. */
+        static Optional<PluginUpgrade> upgradeFor(String key) {
+            return UPGRADES.stream().filter(u -> u.key().equals(key)).findFirst();
+        }
+
+        /** Returns the Java version a plugin version needs (0 when not listed). */
+        static int requiredJava(String key, String version) {
+            int result = 0;
+            MavenVersion v = MavenVersion.parse(version);
+            for (PluginJava entry : JAVA_REQUIREMENTS) {
+                if (entry.key().equals(key)
+                        && v.compareTo(MavenVersion.parse(entry.fromVersion())) >= 0) {
+                    result = Math.max(result, entry.java());
+                }
+            }
+            return result;
+        }
+
+        /**
+         * Plugins Maven 4.0.0-rc-7 binds for a packaging: the default-lifecycle bindings of
+         * impl/maven-core/.../lifecycle/providers/packaging/*LifecycleMappingProvider.java plus the
+         * clean and site lifecycles (DefaultLifecycleRegistry). Empty for packagings defined by
+         * extensions (e.g. bundle), whose bindings come from the extension.
+         */
+        static Set<String> lifecyclePlugins(String packaging) {
+            List<String> names =
+                    switch (packaging) {
+                        case "jar" ->
+                                List.of(
+                                        "resources",
+                                        "compiler",
+                                        "surefire",
+                                        "jar",
+                                        "install",
+                                        "deploy");
+                        case "maven-plugin" ->
+                                List.of(
+                                        "resources",
+                                        "compiler",
+                                        "surefire",
+                                        "jar",
+                                        "plugin",
+                                        "install",
+                                        "deploy");
+                        case "ejb" ->
+                                List.of(
+                                        "resources",
+                                        "compiler",
+                                        "surefire",
+                                        "ejb",
+                                        "install",
+                                        "deploy");
+                        case "rar" ->
+                                List.of(
+                                        "resources",
+                                        "compiler",
+                                        "surefire",
+                                        "rar",
+                                        "install",
+                                        "deploy");
+                        case "war" ->
+                                List.of(
+                                        "resources",
+                                        "compiler",
+                                        "surefire",
+                                        "war",
+                                        "install",
+                                        "deploy");
+                        case "ear" -> List.of("resources", "ear", "install", "deploy");
+                        case "pom", "bom" -> List.of("install", "deploy");
+                        default -> List.of();
+                    };
+            Set<String> result = new TreeSet<>();
+            names.forEach(n -> result.add(APACHE + ":maven-" + n + "-plugin"));
+            if (!names.isEmpty()) {
+                result.add(APACHE + ":maven-clean-plugin");
+                result.add(APACHE + ":maven-site-plugin");
+            }
+            return result;
+        }
+    }
+
+    // =============================================================================================
+    // 5. ENGINE - runs the rules to a fixpoint and enforces the write scope
+    // =============================================================================================
+
+    /**
+     * One applied change in the log.
+     *
+     * @param rule the rule that made it
+     * @param pass the engine pass (1-based)
+     * @param change the change
+     */
+    record LoggedChange(RuleInfo rule, int pass, Change change) {}
+
+    /**
+     * Result of a migration run.
+     *
+     * @param initialState the state before any rule ran
+     * @param finalState the state after all rules reached a fixpoint
+     * @param log every applied change in order
+     * @param findings problems reported by the rules on the final state
+     * @param passes number of engine passes (the last one changed nothing)
+     */
+    record MigrationResult(
+            ProjectState initialState,
+            ProjectState finalState,
+            List<LoggedChange> log,
+            List<Finding> findings,
+            int passes) {
+
+        /** Returns the paths whose content or existence differs between initial and final state. */
+        List<String> changedPaths() {
+            Set<String> candidates = new TreeSet<>();
+            log.forEach(l -> candidates.add(l.change().path()));
+            return candidates.stream()
+                    .filter(p ->
+                            !Objects.equals(initialState.file(p), finalState.file(p))
+                                    || initialState.exists(p) != finalState.exists(p))
+                    .toList();
+        }
+
+        /** Returns all effective-POM keys explained by applied changes. */
+        Set<String> verifyKeys() {
+            Set<String> keys = new TreeSet<>();
+            log.forEach(l -> keys.addAll(l.change().verifyKeys()));
+            return keys;
+        }
+    }
+
+    /** The generic engine; knows nothing about individual rules. */
+    static final class Engine {
+        /**
+         * Upper bound of passes; real projects converge in 2-3. Exceeding it indicates a rule bug.
+         */
+        static final int MAX_PASSES = 10;
+
+        private Engine() {}
+
+        /**
+         * Applies the rules repeatedly until a full pass changes nothing, then collects findings.
+         *
+         * @throws MigrationException if the rules do not converge
+         * @throws IllegalStateException if a rule violates the write scope (a bug in the rule)
+         */
+        static MigrationResult run(ProjectState initial, List<Rule> rules) {
+            ProjectState state = initial;
+            List<LoggedChange> log = new ArrayList<>();
+            for (int pass = 1; pass <= MAX_PASSES; pass++) {
+                int logged = log.size();
+                for (Rule rule : rules) {
+                    state = applyRule(rule, state, pass, log);
+                }
+                if (log.size() == logged) {
+                    return new MigrationResult(
+                            initial, state, List.copyOf(log), findings(rules, state), pass);
+                }
+            }
+            List<String> last =
+                    log.subList(Math.max(0, log.size() - 3), log.size()).stream()
+                            .map(l -> l.rule().id() + " " + l.change().path())
+                            .toList();
+            throw new MigrationException(
+                    "The rules did not reach a stable result after "
+                            + MAX_PASSES
+                            + " passes; please report this. Last changes: "
+                            + last);
+        }
+
+        /** Applies one rule's changes to the state, checking the write scope; logs real changes. */
+        private static ProjectState applyRule(
+                Rule rule, ProjectState state, int pass, List<LoggedChange> log) {
+            ProjectState current = state;
+            Set<String> seen = new HashSet<>();
+            for (Change change : rule.apply(state)) {
+                WriteScope.check(rule.info(), change, state);
+                if (!seen.add(change.path())) {
+                    throw new IllegalStateException(
+                            "rule "
+                                    + rule.info().id()
+                                    + " changed "
+                                    + change.path()
+                                    + " twice in one step");
+                }
+                if (!isNoOp(current, change)) {
+                    current = current.with(change);
+                    log.add(new LoggedChange(rule.info(), pass, change));
+                }
+            }
+            return current;
+        }
+
+        private static boolean isNoOp(ProjectState state, Change change) {
+            return change.content().isPresent()
+                    ? state.file(change.path()).equals(change.content())
+                    : !state.exists(change.path());
+        }
+
+        private static List<Finding> findings(List<Rule> rules, ProjectState state) {
+            List<Finding> findings = new ArrayList<>();
+            for (Rule rule : rules) {
+                findings.addAll(rule.detect(state));
+            }
+            return List.copyOf(new LinkedHashSet<>(findings));
+        }
+    }
+
+    /**
+     * The write scope: POMs of the project, .mvn/**, mvnw and mvnw.cmd always; any other file only
+     * through an ERROR_FIX rule that names the Maven 4 error it prevents. Nothing outside the
+     * project directory, ever.
+     */
+    static final class WriteScope {
+        private WriteScope() {}
+
+        /** Throws if the change is outside the scope allowed for its rule. */
+        static void check(RuleInfo rule, Change change, ProjectState state) {
+            String path = change.path();
+            if (!isNormalRelativePath(path)) {
+                throw new IllegalStateException(
+                        "rule " + rule.id() + " produced an invalid path: " + path);
+            }
+            if (rule.category() == Category.DETECTION) {
+                throw new IllegalStateException(
+                        "detection rule " + rule.id() + " tried to change " + path);
+            }
+            if (state.poms().contains(path) && change.content().isEmpty()) {
+                throw new IllegalStateException(
+                        "rule " + rule.id() + " tried to delete POM " + path);
+            }
+            boolean errorFix =
+                    rule.category() == Category.ERROR_FIX && change.preventedError().isPresent();
+            if (!alwaysInScope(path, state) && !errorFix) {
+                throw new IllegalStateException(
+                        "rule "
+                                + rule.id()
+                                + " may not change "
+                                + path
+                                + " (outside the POM/.mvn scope)");
+            }
+        }
+
+        /** Returns whether a path is relative, uses '/', and has no "." or ".." segments. */
+        private static boolean isNormalRelativePath(String path) {
+            boolean plain =
+                    !path.isEmpty()
+                            && !path.startsWith("/")
+                            && !path.contains("\\")
+                            && !path.contains(":");
+            return plain && ProjectPaths.resolve("", path).map(path::equals).orElse(false);
+        }
+
+        /** Returns whether a path is always writable (project POMs, .mvn/**, mvnw, mvnw.cmd). */
+        static boolean alwaysInScope(String path, ProjectState state) {
+            return state.poms().contains(path)
+                    || path.startsWith(".mvn/")
+                    || "mvnw".equals(path)
+                    || "mvnw.cmd".equals(path);
+        }
+    }
+
+    // =============================================================================================
+    // 6. DOMAIN - rule contract, project state, POM views, reactor index, Java requirement
+    // =============================================================================================
+
+    /** What kind of change a rule makes; drives the report and the write-scope check. */
+    enum Category {
+        /** Maven 4 fails or warns without this change. */
+        REQUIRED("required migration"),
+        /** Uses an optional Maven 4 feature. */
+        MODERNIZATION("Maven 4 modernization"),
+        /** Removes something Maven 4 no longer needs. */
+        CLEANUP("removal of unnecessary content"),
+        /** Edits a file outside the always-in-scope set to prevent a Maven 4 error. */
+        ERROR_FIX("fix for a Maven 4 error outside the POM/.mvn scope"),
+        /** Reports only; never changes files. */
+        DETECTION("detection only");
+
+        private final String label;
+
+        Category(String label) {
+            this.label = label;
+        }
+
+        /** Returns the human-readable label. */
+        String label() {
+            return label;
+        }
+    }
+
+    /**
+     * Static description of a rule.
+     *
+     * @param id stable kebab-case identifier used in logs, JSON and the report
+     * @param title one-line description of what the rule does
+     * @param category kind of change
+     * @param rationale why the change is needed and why it is safe
+     * @param sources references (URLs, source files); details in SOURCES.md
+     */
+    record RuleInfo(
+            String id, String title, Category category, String rationale, List<String> sources) {}
+
+    /**
+     * A migration rule. Rules are pure: they read a {@link ProjectState} and return planned changes
+     * or findings; they never touch the file system. The engine applies the returned changes and
+     * runs every rule again until nothing changes, so a rule only has to handle the state it sees.
+     */
+    @SuppressWarnings("PMD.ImplicitFunctionalInterface") // a rule is a class, not a lambda
+    interface Rule {
+        /** Returns the rule's static description. */
+        RuleInfo info();
+
+        /**
+         * Reports problems this rule recognises but does not fix automatically. Called once on the
+         * final state. The default reports nothing.
+         */
+        default List<Finding> detect(ProjectState state) {
+            return List.of();
+        }
+
+        /**
+         * Returns the changes this rule makes to the given state; empty when nothing applies. Must
+         * return no changes when applied to its own output (idempotence). The default changes
+         * nothing.
+         */
+        default List<Change> apply(ProjectState state) {
+            return List.of();
+        }
+
+        /** Creates a WARNING finding of this rule (manual action needed). */
+        default Finding warning(String path, String message) {
+            return new Finding(info().id(), Severity.WARNING, path, message);
+        }
+
+        /** Creates an INFO finding of this rule (a suggestion). */
+        default Finding note(String path, String message) {
+            return new Finding(info().id(), Severity.INFO, path, message);
+        }
+    }
+
+    /** Severity of a finding. */
+    enum Severity {
+        WARNING,
+        INFO
+    }
+
+    /**
+     * A detected problem that needs manual attention (or is informational).
+     *
+     * @param ruleId the reporting rule
+     * @param severity warning (manual action needed) or info
+     * @param path project-relative file, or empty when not file specific
+     * @param message what was found and what to do
+     */
+    record Finding(String ruleId, Severity severity, String path, String message) {}
+
+    /**
+     * A planned change of one file.
+     *
+     * @param path project-relative path using '/'
+     * @param content new content, or empty to delete the file
+     * @param summary one-line description of what changed
+     * @param details additional lines (e.g. each edited element)
+     * @param verifyKeys effective-POM keys this change is expected to alter (for --verify), e.g.
+     *     {@code plugin:org.apache.maven.plugins:maven-surefire-plugin}
+     * @param preventedError for ERROR_FIX changes: the Maven 4 error or warning this prevents
+     */
+    record Change(
+            String path,
+            Optional<FileContent> content,
+            String summary,
+            List<String> details,
+            Set<String> verifyKeys,
+            Optional<String> preventedError) {
+
+        /** Creates a content change. */
+        static Change of(String path, FileContent content, String summary, List<String> details) {
+            return new Change(
+                    path,
+                    Optional.of(content),
+                    summary,
+                    List.copyOf(details),
+                    Set.of(),
+                    Optional.empty());
+        }
+
+        /** Creates a deletion. */
+        static Change delete(String path, String summary) {
+            return new Change(
+                    path, Optional.empty(), summary, List.of(), Set.of(), Optional.empty());
+        }
+
+        /** Returns a copy carrying effective-POM keys this change explains. */
+        Change withVerifyKeys(Set<String> keys) {
+            return new Change(path, content, summary, details, Set.copyOf(keys), preventedError);
+        }
+
+        /** Returns a copy that names the Maven 4 error this change prevents. */
+        Change preventing(String error) {
+            return new Change(path, content, summary, details, verifyKeys, Optional.of(error));
+        }
+    }
+
+    /** Reads external parent POMs (read-only), e.g. from the local Maven repository. */
+    @FunctionalInterface
+    interface ExternalPoms {
+        /** Returns the POM text of {@code groupId:artifactId:version} if available. */
+        Optional<String> read(String groupId, String artifactId, String version);
+
+        /** Returns a lookup that never finds anything. */
+        static ExternalPoms none() {
+            return (g, a, v) -> Optional.empty();
+        }
+    }
+
+    /** Reads project files that were not preloaded (e.g. Java sources), read-only. */
+    @FunctionalInterface
+    interface FileReader {
+        /** Returns the UTF-8 (best effort) text of a project-relative file. */
+        Optional<String> read(String path);
+    }
+
+    /**
+     * Immutable snapshot of the project as the rules see it: the text of every relevant file, the
+     * list of all files, and read-only access to external information. Derived views (the POM index
+     * and the Java requirement) are computed on first use and cached per snapshot.
+     */
+    static final class ProjectState {
+        private final Path root;
+        private final Map<String, FileContent> files;
+        private final NavigableSet<String> paths;
+        private final FileReader otherFiles;
+        private final ExternalPoms externalPoms;
+        private final boolean addWrapper;
+        private PomIndex pomIndex;
+        private JavaRequirement javaRequirement;
+
+        /**
+         * Creates a snapshot.
+         *
+         * @param root the project directory (informational)
+         * @param files loaded text files by project-relative path
+         * @param paths every existing file path (directory markers end with '/')
+         * @param otherFiles read-only access to files that were not preloaded
+         * @param externalPoms read-only lookup of external parent POMs
+         * @param addWrapper whether a missing Maven Wrapper should be added
+         */
+        ProjectState(
+                Path root,
+                Map<String, FileContent> files,
+                Set<String> paths,
+                FileReader otherFiles,
+                ExternalPoms externalPoms,
+                boolean addWrapper) {
+            this.root = root;
+            this.files = Collections.unmodifiableMap(new TreeMap<>(files));
+            NavigableSet<String> all = new TreeSet<>(paths);
+            all.addAll(files.keySet());
+            this.paths = Collections.unmodifiableNavigableSet(all);
+            this.otherFiles = otherFiles;
+            this.externalPoms = externalPoms;
+            this.addWrapper = addWrapper;
+        }
+
+        /** Returns the project directory (informational; rules must not access it). */
+        Path root() {
+            return root;
+        }
+
+        /** Returns the loaded text file at a path. */
+        Optional<FileContent> file(String path) {
+            return Optional.ofNullable(files.get(path));
+        }
+
+        /** Returns the text of a loaded file. */
+        Optional<String> text(String path) {
+            return file(path).map(FileContent::text);
+        }
+
+        /** Returns all loaded text files. */
+        Map<String, FileContent> files() {
+            return files;
+        }
+
+        /** Returns whether any file (text or binary) exists at the path. */
+        boolean exists(String path) {
+            return paths.contains(path);
+        }
+
+        /** Returns whether any file exists below the directory (e.g. ".mvn"). */
+        boolean directoryExists(String directory) {
+            String prefix = directory.endsWith("/") ? directory : directory + "/";
+            String next = paths.ceiling(prefix);
+            return next != null && next.startsWith(prefix);
+        }
+
+        /** Returns every file path in the project (sorted). */
+        Set<String> paths() {
+            return paths;
+        }
+
+        /** Reads a file that was not preloaded (read-only, best effort). */
+        Optional<String> readOther(String path) {
+            return text(path).or(() -> otherFiles.read(path));
+        }
+
+        /** Returns the external POM lookup. */
+        ExternalPoms externalPoms() {
+            return externalPoms;
+        }
+
+        /** Returns whether a missing Maven Wrapper should be added. */
+        boolean addWrapper() {
+            return addWrapper;
+        }
+
+        /** Returns the POM index of this snapshot. */
+        PomIndex poms() {
+            if (pomIndex == null) {
+                pomIndex = PomIndex.build(this);
+            }
+            return pomIndex;
+        }
+
+        /** Returns the Java requirement analysis of this snapshot. */
+        JavaRequirement java() {
+            if (javaRequirement == null) {
+                javaRequirement = JavaRequirement.analyze(this);
+            }
+            return javaRequirement;
+        }
+
+        /** Returns a new snapshot with the change applied. */
+        ProjectState with(Change change) {
+            Map<String, FileContent> newFiles = new TreeMap<>(files);
+            Set<String> newPaths = new TreeSet<>(paths);
+            if (change.content().isPresent()) {
+                newFiles.put(change.path(), change.content().get());
+                newPaths.add(change.path());
+            } else {
+                newFiles.remove(change.path());
+                newPaths.remove(change.path());
+            }
+            return new ProjectState(root, newFiles, newPaths, otherFiles, externalPoms, addWrapper);
+        }
+    }
+
+    /** Path helpers for project-relative paths with '/' separators. */
+    static final class ProjectPaths {
+        private ProjectPaths() {}
+
+        /** Returns the directory part ("" for top-level files). */
+        static String directory(String path) {
+            int slash = path.lastIndexOf('/');
+            return slash < 0 ? "" : path.substring(0, slash);
+        }
+
+        /**
+         * Joins a directory and a relative path and normalises "." and "..". Empty if it escapes.
+         */
+        static Optional<String> resolve(String directory, String relative) {
+            String rel = relative.trim().replace('\\', '/');
+            if (rel.startsWith("/") || rel.matches("^[A-Za-z]:.*")) {
+                return Optional.empty();
+            }
+            List<String> parts = new ArrayList<>();
+            for (String p : (directory.isEmpty() ? rel : directory + "/" + rel).split("/", -1)) {
+                if (p.isEmpty() || ".".equals(p)) {
+                    continue;
+                }
+                if ("..".equals(p)) {
+                    if (parts.isEmpty()) {
+                        return Optional.empty();
+                    }
+                    parts.remove(parts.size() - 1);
+                } else {
+                    parts.add(p);
+                }
+            }
+            return Optional.of(String.join("/", parts));
+        }
+
+        /** Joins a directory and a file name. */
+        static String join(String directory, String name) {
+            return directory.isEmpty() ? name : directory + "/" + name;
+        }
+
+        /** Returns the relative path from one directory to a file, using "..". */
+        static String relativize(String fromDirectory, String toFile) {
+            List<String> from =
+                    fromDirectory.isEmpty() ? List.of() : List.of(fromDirectory.split("/", -1));
+            List<String> to = List.of(toFile.split("/", -1));
+            int common = 0;
+            while (common < from.size()
+                    && common < to.size() - 1
+                    && from.get(common).equals(to.get(common))) {
+                common++;
+            }
+            List<String> parts = new ArrayList<>();
+            for (int i = common; i < from.size(); i++) {
+                parts.add("..");
+            }
+            parts.addAll(to.subList(common, to.size()));
+            return String.join("/", parts);
+        }
+    }
+
+    /**
+     * The coordinates of a POM's {@code <parent>}.
+     *
+     * @param groupId declared groupId, if any
+     * @param artifactId declared artifactId, if any
+     * @param version declared version, if any
+     * @param relativePath empty when the element is absent, "" when explicitly empty
+     */
+    record ParentRef(
+            Optional<String> groupId,
+            Optional<String> artifactId,
+            Optional<String> version,
+            Optional<String> relativePath) {}
+
+    /**
+     * A plugin declaration inside a POM.
+     *
+     * @param element the {@code <plugin>} element
+     * @param groupId declared groupId or the default {@code org.apache.maven.plugins}
+     * @param artifactId declared artifactId
+     * @param managed whether it sits in a {@code pluginManagement} section
+     */
+    record PluginRef(XmlElement element, String groupId, String artifactId, boolean managed) {
+        static final String DEFAULT_GROUP = "org.apache.maven.plugins";
+
+        /** Returns {@code groupId:artifactId}. */
+        String key() {
+            return groupId + ":" + artifactId;
+        }
+
+        /** Returns the {@code <version>} element. */
+        Optional<XmlElement> versionElement() {
+            return element.child("version");
+        }
+
+        /** Returns the declared version text (may be an expression). */
+        Optional<String> version() {
+            return element.childText("version");
+        }
+
+        /** Creates a reference for a {@code <plugin>} element, or empty without artifactId. */
+        static Optional<PluginRef> of(XmlElement plugin) {
+            Optional<String> artifactId = plugin.childText("artifactId");
+            if (artifactId.isEmpty()) {
+                return Optional.empty();
+            }
+            String groupId = plugin.childText("groupId").orElse(DEFAULT_GROUP);
+            boolean managed =
+                    plugin.parent()
+                            .flatMap(XmlElement::parent)
+                            .map(p -> "pluginManagement".equals(p.name()))
+                            .orElse(false);
+            return Optional.of(new PluginRef(plugin, groupId, artifactId.get(), managed));
+        }
+    }
+
+    /** A read-only view of one POM document with convenience accessors. */
+    static final class Pom {
+        private final String path;
+        private final XmlDocument doc;
+        private final FileContent content;
+
+        /**
+         * Parses a POM.
+         *
+         * @throws XmlParseException if the file is not well-formed or its root is not {@code
+         *     <project>} (namespace-prefixed POMs are not supported)
+         */
+        Pom(String path, FileContent content) {
+            this.path = path;
+            this.content = content;
+            this.doc = XmlDocument.parse(content.text(), path);
+            if (!"project".equals(doc.root().name())) {
+                throw new XmlParseException(
+                        path
+                                + ": root element is <"
+                                + doc.root().name()
+                                + ">, expected <project> (prefixed POM namespaces are not"
+                                + " supported)");
+            }
+        }
+
+        /** Returns the project-relative path of the POM file. */
+        String path() {
+            return path;
+        }
+
+        /** Returns the directory of the POM ("" for the root). */
+        String directory() {
+            return ProjectPaths.directory(path);
+        }
+
+        /** Returns the parsed document. */
+        XmlDocument doc() {
+            return doc;
+        }
+
+        /** Returns the file content (text and encoding). */
+        FileContent content() {
+            return content;
+        }
+
+        /** Returns the {@code <project>} element. */
+        XmlElement project() {
+            return doc.root();
+        }
+
+        /** Returns the declared groupId. */
+        Optional<String> groupId() {
+            return project().childText("groupId");
+        }
+
+        /** Returns the declared artifactId. */
+        Optional<String> artifactId() {
+            return project().childText("artifactId");
+        }
+
+        /** Returns the declared version. */
+        Optional<String> version() {
+            return project().childText("version");
+        }
+
+        /** Returns the packaging (default {@code jar}). */
+        String packaging() {
+            return project().childText("packaging").orElse("jar");
+        }
+
+        /** Returns the parent reference. */
+        Optional<ParentRef> parent() {
+            return project()
+                    .child("parent")
+                    .map(p ->
+                            new ParentRef(
+                                    p.childText("groupId"),
+                                    p.childText("artifactId"),
+                                    p.childText("version"),
+                                    p.child("relativePath").map(XmlElement::text)));
+        }
+
+        /** Returns the model version from {@code <modelVersion>} or the namespace. */
+        String modelVersion() {
+            Optional<String> declared = project().childText("modelVersion");
+            if (declared.isPresent()) {
+                return declared.get();
+            }
+            String ns = project().attribute("xmlns").map(XmlAttribute::value).orElse("");
+            return ns.startsWith("http://maven.apache.org/POM/")
+                    ? ns.substring("http://maven.apache.org/POM/".length())
+                    : "4.0.0";
+        }
+
+        /** Returns whether the POM uses model version 4.1.0. */
+        boolean isModel410() {
+            return Target.MODEL_VERSION_410.equals(modelVersion());
+        }
+
+        /** Returns the project element and every profile element (the "model bases"). */
+        List<XmlElement> modelBases() {
+            List<XmlElement> bases = new ArrayList<>();
+            bases.add(project());
+            project().child("profiles").ifPresent(p -> bases.addAll(p.children("profile")));
+            return bases;
+        }
+
+        /**
+         * Returns {@code <modules>}/{@code <subprojects>} entries of the project and all profiles.
+         */
+        List<XmlElement> moduleEntries() {
+            List<XmlElement> result = new ArrayList<>();
+            for (XmlElement base : modelBases()) {
+                base.child("modules").ifPresent(m -> result.addAll(m.children("module")));
+                base.child("subprojects").ifPresent(m -> result.addAll(m.children("subproject")));
+            }
+            return result;
+        }
+
+        /** Returns whether the project element itself (not a profile) lists modules/subprojects. */
+        boolean declaresSubprojects() {
+            return project().child("modules").map(m -> !m.children().isEmpty()).orElse(false)
+                    || project()
+                            .child("subprojects")
+                            .map(m -> !m.children().isEmpty())
+                            .orElse(false);
+        }
+
+        /** Returns the {@code <properties>} of the project element (profiles excluded). */
+        Map<String, String> properties() {
+            Map<String, String> props = new LinkedHashMap<>();
+            project()
+                    .child("properties")
+                    .ifPresent(p -> p.children().forEach(c -> props.put(c.name(), c.text())));
+            return props;
+        }
+
+        /**
+         * Returns the {@code <plugins>} containers: build, pluginManagement, in project and
+         * profiles.
+         */
+        List<XmlElement> pluginContainers() {
+            List<XmlElement> result = new ArrayList<>();
+            for (XmlElement base : modelBases()) {
+                base.child("build")
+                        .ifPresent(build -> {
+                            build.child("plugins").ifPresent(result::add);
+                            build.child("pluginManagement", "plugins").ifPresent(result::add);
+                        });
+            }
+            return result;
+        }
+
+        /** Returns every plugin declaration in build sections (project and profiles). */
+        List<PluginRef> plugins() {
+            List<PluginRef> result = new ArrayList<>();
+            for (XmlElement container : pluginContainers()) {
+                for (XmlElement plugin : container.children("plugin")) {
+                    PluginRef.of(plugin).ifPresent(result::add);
+                }
+            }
+            return result;
+        }
+
+        /**
+         * Returns the {@code <dependencies>} containers of the project and profiles, managed or
+         * not.
+         */
+        List<XmlElement> dependencyContainers() {
+            List<XmlElement> result = new ArrayList<>();
+            for (XmlElement base : modelBases()) {
+                base.child("dependencies").ifPresent(result::add);
+                base.child("dependencyManagement", "dependencies").ifPresent(result::add);
+            }
+            return result;
+        }
+
+        /** Returns whether a {@code <dependencies>} container is a dependencyManagement section. */
+        static boolean isManaged(XmlElement dependencies) {
+            return dependencies
+                    .parent()
+                    .map(p -> "dependencyManagement".equals(p.name()))
+                    .orElse(false);
+        }
+    }
+
+    /**
+     * Resolves {@code ${...}} expressions against an ordered property chain (nearest POM wins),
+     * user properties from {@code .mvn/maven.config}, and basic project values.
+     */
+    static final class PropertyResolver {
+        private static final Pattern EXPRESSION = Pattern.compile("\\$\\{([^}]+)}");
+        private final Map<String, String> values;
+
+        PropertyResolver(Map<String, String> values) {
+            this.values = Map.copyOf(values);
+        }
+
+        /** Returns the raw (unresolved) value of a property. */
+        Optional<String> raw(String name) {
+            return Optional.ofNullable(values.get(name));
+        }
+
+        /**
+         * Resolves all expressions it can (nested up to ten levels); unknown ones stay as written.
+         */
+        String resolve(String text) {
+            String current = text;
+            for (int depth = 0; depth < 10 && current.contains("${"); depth++) {
+                Matcher m = EXPRESSION.matcher(current);
+                StringBuilder sb = new StringBuilder();
+                boolean changed = false;
+                while (m.find()) {
+                    String value = values.get(m.group(1));
+                    if (value != null) {
+                        changed = true;
+                    }
+                    m.appendReplacement(
+                            sb, Matcher.quoteReplacement(value != null ? value : m.group()));
+                }
+                m.appendTail(sb);
+                current = sb.toString();
+                if (!changed) {
+                    break;
+                }
+            }
+            return current;
+        }
+
+        /** Returns the property name if the text is exactly one expression {@code ${name}}. */
+        static Optional<String> singleExpression(String text) {
+            Matcher m = EXPRESSION.matcher(text.trim());
+            return m.matches() ? Optional.of(m.group(1)) : Optional.empty();
+        }
+    }
+
+    /**
+     * An external (non-project) ancestor POM read from the local repository.
+     *
+     * @param coordinates {@code groupId:artifactId:version}
+     * @param doc the parsed POM
+     */
+    record ExternalPom(String coordinates, XmlDocument doc) {}
+
+    /**
+     * The project's POMs as Maven 4 discovers them: the root POM, every module/subproject reached
+     * from it (profiles included), discovered subprojects of 4.1.0 aggregators, and local parents.
+     * POMs outside this set (e.g. integration-test projects under src/it) are never touched.
+     */
+    static final class PomIndex {
+        private final ProjectState state;
+        private final Map<String, Pom> poms;
+        private final Map<String, String> localParentPaths;
+        private final Map<String, String> userProperties;
+
+        private PomIndex(
+                ProjectState state,
+                Map<String, Pom> poms,
+                Map<String, String> localParentPaths,
+                Map<String, String> userProperties) {
+            this.state = state;
+            this.poms = poms;
+            this.localParentPaths = localParentPaths;
+            this.userProperties = userProperties;
+        }
+
+        /** Discovers and parses the project's POMs. */
+        static PomIndex build(ProjectState state) {
+            Map<String, Pom> poms = new LinkedHashMap<>();
+            Map<String, String> parents = new HashMap<>();
+            Deque<String> queue = new ArrayDeque<>(List.of("pom.xml"));
+            while (!queue.isEmpty()) {
+                String path = queue.removeFirst();
+                if (poms.containsKey(path) || state.file(path).isEmpty()) {
+                    continue;
+                }
+                Pom pom = new Pom(path, state.file(path).get());
+                poms.put(path, pom);
+                queue.addAll(modulePaths(state, pom));
+                localParentPath(state, pom)
+                        .ifPresent(parentPath -> {
+                            parents.put(path, parentPath);
+                            queue.add(parentPath);
+                        });
+            }
+            return new PomIndex(state, poms, parents, MavenConfig.userProperties(state));
+        }
+
+        private static List<String> modulePaths(ProjectState state, Pom pom) {
+            List<String> result = new ArrayList<>();
+            for (XmlElement module : pom.moduleEntries()) {
+                moduleToPomPath(state, pom.directory(), module.text()).ifPresent(result::add);
+            }
+            if (pom.isModel410() && "pom".equals(pom.packaging()) && !pom.declaresSubprojects()) {
+                result.addAll(discoveredSubprojects(state, pom.directory()).values());
+            }
+            return result;
+        }
+
+        /** Resolves a module/subproject entry to the POM file it denotes. */
+        static Optional<String> moduleToPomPath(
+                ProjectState state, String directory, String entry) {
+            Optional<String> resolved = ProjectPaths.resolve(directory, entry);
+            if (resolved.isEmpty()) {
+                return Optional.empty();
+            }
+            String p = resolved.get();
+            String pomPath = p.endsWith(".xml") ? p : ProjectPaths.join(p, "pom.xml");
+            return state.exists(pomPath) ? Optional.of(pomPath) : Optional.empty();
+        }
+
+        /**
+         * Returns the direct subdirectories containing a pom.xml, as Maven 4 discovers subprojects
+         * (DefaultModelBuilder, 4.0.0-rc-7): directory name to POM path, sorted by name.
+         */
+        static Map<String, String> discoveredSubprojects(ProjectState state, String directory) {
+            Map<String, String> result = new TreeMap<>();
+            String prefix = directory.isEmpty() ? "" : directory + "/";
+            for (String path : state.paths()) {
+                if (path.startsWith(prefix) && path.endsWith("/pom.xml")) {
+                    String rest = path.substring(prefix.length());
+                    String[] parts = rest.split("/", -1);
+                    if (parts.length == 2) {
+                        result.put(parts[0], path);
+                    }
+                }
+            }
+            return result;
+        }
+
+        /**
+         * Resolves the local parent like Maven 4: relativePath (default "..") pointing at a POM
+         * inside the project whose groupId/artifactId match the declaration (or that declares no
+         * coordinates, as allowed by 4.1.0 parent inference).
+         */
+        static Optional<String> localParentPath(ProjectState state, Pom pom) {
+            Optional<ParentRef> parent = pom.parent();
+            if (parent.isEmpty()) {
+                return Optional.empty();
+            }
+            Optional<String> candidate = relativePathTarget(state, pom, parent.get());
+            if (candidate.isEmpty() || state.file(candidate.get()).isEmpty()) {
+                return Optional.empty();
+            }
+            Pom candidatePom = new Pom(candidate.get(), state.file(candidate.get()).get());
+            return coordinatesMatch(parent.get(), candidatePom) ? candidate : Optional.empty();
+        }
+
+        /** Returns the POM path the parent's relativePath points to (without checking it). */
+        static Optional<String> relativePathTarget(ProjectState state, Pom pom, ParentRef parent) {
+            String relative = parent.relativePath().orElse("..");
+            if (relative.isBlank()) {
+                return Optional.empty();
+            }
+            Optional<String> resolved = ProjectPaths.resolve(pom.directory(), relative);
+            if (resolved.isEmpty()) {
+                return Optional.empty();
+            }
+            String p = resolved.get();
+            return Optional.of(p.endsWith(".xml") ? p : ProjectPaths.join(p, "pom.xml"));
+        }
+
+        /** Returns whether a parent declaration matches a POM by groupId and artifactId. */
+        static boolean coordinatesMatch(ParentRef parent, Pom candidate) {
+            Optional<String> candidateGroup =
+                    candidate.groupId().or(() -> candidate.parent().flatMap(ParentRef::groupId));
+            boolean groupOk = parent.groupId().isEmpty() || parent.groupId().equals(candidateGroup);
+            boolean artifactOk =
+                    parent.artifactId().isEmpty()
+                            || parent.artifactId().equals(candidate.artifactId());
+            return groupOk && artifactOk;
+        }
+
+        /** Returns all project POMs in discovery order (root first). */
+        List<Pom> all() {
+            return List.copyOf(poms.values());
+        }
+
+        /** Returns the POM at a path. */
+        Optional<Pom> get(String path) {
+            return Optional.ofNullable(poms.get(path));
+        }
+
+        /** Returns the root POM. */
+        Pom root() {
+            return poms.get("pom.xml");
+        }
+
+        /** Returns whether a path is one of the project POMs. */
+        boolean contains(String path) {
+            return poms.containsKey(path);
+        }
+
+        /** Returns the local parent of a POM. */
+        Optional<Pom> localParent(Pom pom) {
+            return Optional.ofNullable(localParentPaths.get(pom.path())).map(poms::get);
+        }
+
+        /** Returns the local ancestors, nearest first. */
+        List<Pom> localAncestors(Pom pom) {
+            List<Pom> result = new ArrayList<>();
+            Optional<Pom> current = localParent(pom);
+            while (current.isPresent() && !result.contains(current.get())) {
+                result.add(current.get());
+                current = localParent(current.get());
+            }
+            return result;
+        }
+
+        /**
+         * Returns the topmost local POM of a POM's parent chain (the POM itself if it has none).
+         */
+        Pom localTop(Pom pom) {
+            List<Pom> ancestors = localAncestors(pom);
+            return ancestors.isEmpty() ? pom : ancestors.get(ancestors.size() - 1);
+        }
+
+        /** Returns the effective groupId (own, declared parent's, or inferred local parent's). */
+        Optional<String> groupId(Pom pom) {
+            return pom.groupId()
+                    .or(() -> pom.parent().flatMap(ParentRef::groupId))
+                    .or(() -> localParent(pom).flatMap(this::groupId));
+        }
+
+        /** Returns the effective version (own, declared parent's, or inferred local parent's). */
+        Optional<String> version(Pom pom) {
+            return pom.version()
+                    .or(() -> pom.parent().flatMap(ParentRef::version))
+                    .or(() -> localParent(pom).flatMap(this::version));
+        }
+
+        /** Returns the effective {@code groupId:artifactId}. */
+        Optional<String> key(Pom pom) {
+            return groupId(pom).flatMap(g -> pom.artifactId().map(a -> g + ":" + a));
+        }
+
+        /** Returns the project POM with the given groupId and artifactId. */
+        Optional<Pom> byKey(String groupId, String artifactId) {
+            return poms.values().stream()
+                    .filter(p -> key(p).equals(Optional.of(groupId + ":" + artifactId)))
+                    .findFirst();
+        }
+
+        /** Returns the project POMs with the given artifactId (any groupId). */
+        List<Pom> byArtifactId(String artifactId) {
+            return poms.values().stream()
+                    .filter(p -> p.artifactId().equals(Optional.of(artifactId)))
+                    .toList();
+        }
+
+        /**
+         * Returns the external ancestors of a POM (beyond its local top), read from the local
+         * repository; stops at the first one that is unavailable.
+         */
+        List<ExternalPom> externalChain(Pom pom) {
+            Pom top = localTop(pom);
+            List<ExternalPom> chain = new ArrayList<>();
+            Optional<ParentRef> parent =
+                    localParent(top).isPresent() ? Optional.empty() : top.parent();
+            PropertyResolver resolver = new PropertyResolver(localProperties(top));
+            for (int depth = 0; parent.isPresent() && depth < 20; depth++) {
+                ParentRef ref = parent.get();
+                if (ref.groupId().isEmpty()
+                        || ref.artifactId().isEmpty()
+                        || ref.version().isEmpty()) {
+                    break;
+                }
+                String version = resolver.resolve(ref.version().get());
+                String coords = ref.groupId().get() + ":" + ref.artifactId().get() + ":" + version;
+                Optional<String> text =
+                        state.externalPoms()
+                                .read(ref.groupId().get(), ref.artifactId().get(), version);
+                if (text.isEmpty()) {
+                    break;
+                }
+                XmlDocument doc = XmlDocument.parse(text.get(), coords);
+                chain.add(new ExternalPom(coords, doc));
+                parent =
+                        doc.root()
+                                .child("parent")
+                                .map(p ->
+                                        new ParentRef(
+                                                p.childText("groupId"),
+                                                p.childText("artifactId"),
+                                                p.childText("version"),
+                                                Optional.empty()));
+            }
+            return chain;
+        }
+
+        /**
+         * Returns the coordinates of the first external parent that could not be read, if the POM
+         * has an external parent chain that is incomplete.
+         */
+        Optional<String> missingExternalParent(Pom pom) {
+            Pom top = localTop(pom);
+            if (top.parent().isEmpty() || localParent(top).isPresent()) {
+                return Optional.empty();
+            }
+            List<ExternalPom> chain = externalChain(pom);
+            Optional<ParentRef> next =
+                    chain.isEmpty()
+                            ? top.parent()
+                            : chain.get(chain.size() - 1)
+                                    .doc()
+                                    .root()
+                                    .child("parent")
+                                    .map(p ->
+                                            new ParentRef(
+                                                    p.childText("groupId"),
+                                                    p.childText("artifactId"),
+                                                    p.childText("version"),
+                                                    Optional.empty()));
+            return next.map(ref ->
+                    ref.groupId().orElse("?")
+                            + ":"
+                            + ref.artifactId().orElse("?")
+                            + ":"
+                            + ref.version().orElse("?"));
+        }
+
+        /**
+         * Returns properties of a POM and its local ancestors (nearest wins) plus user properties.
+         */
+        private Map<String, String> localProperties(Pom pom) {
+            Map<String, String> result = new HashMap<>();
+            List<Pom> chain = new ArrayList<>(localAncestors(pom));
+            Collections.reverse(chain);
+            chain.add(pom);
+            for (Pom p : chain) {
+                result.putAll(p.properties());
+            }
+            addProjectValues(result, pom);
+            result.putAll(userProperties);
+            return result;
+        }
+
+        /**
+         * Returns a resolver for a POM: user properties, then the POM's own and inherited
+         * properties (local chain, then external chain), then project values.
+         */
+        PropertyResolver properties(Pom pom) {
+            Map<String, String> result = new HashMap<>();
+            List<ExternalPom> external = new ArrayList<>(externalChain(pom));
+            Collections.reverse(external);
+            for (ExternalPom ext : external) {
+                ext.doc()
+                        .root()
+                        .child("properties")
+                        .ifPresent(p -> p.children().forEach(c -> result.put(c.name(), c.text())));
+            }
+            result.putAll(localProperties(pom));
+            return new PropertyResolver(result);
+        }
+
+        private void addProjectValues(Map<String, String> props, Pom pom) {
+            version(pom).ifPresent(v -> props.put("project.version", v));
+            groupId(pom).ifPresent(g -> props.put("project.groupId", g));
+            pom.artifactId().ifPresent(a -> props.put("project.artifactId", a));
+            pom.parent()
+                    .flatMap(ParentRef::version)
+                    .ifPresent(v -> props.put("project.parent.version", v));
+        }
+
+        /** Returns the project POMs whose local parent is the given POM. */
+        List<Pom> localChildren(Pom pom) {
+            return poms.values().stream()
+                    .filter(p -> localParent(p).map(pp -> pp.equals(pom)).orElse(false))
+                    .toList();
+        }
+    }
+
+    /**
+     * Reads {@code .mvn/maven.config}. Since Maven 3.9 and in Maven 4 every non-empty line that
+     * does not start with '#' is exactly one command-line argument
+     * (MavenParser.parseMavenConfigOptions, 4.0.0-rc-7).
+     */
+    static final class MavenConfig {
+        static final String PATH = ".mvn/maven.config";
+
+        private MavenConfig() {}
+
+        /** Returns the arguments of a maven.config text (one per line, comments skipped). */
+        static List<String> arguments(String text) {
+            return text.lines()
+                    .map(String::strip)
+                    .filter(l -> !l.isEmpty() && !l.startsWith("#"))
+                    .toList();
+        }
+
+        /** Returns the -D properties declared in .mvn/maven.config. */
+        static Map<String, String> userProperties(ProjectState state) {
+            Map<String, String> props = new HashMap<>();
+            for (String argument : arguments(state.text(PATH).orElse(""))) {
+                if (argument.startsWith("-D") && argument.length() > 2) {
+                    String def = argument.substring(2);
+                    int eq = def.indexOf('=');
+                    props.put(
+                            eq < 0 ? def : def.substring(0, eq),
+                            eq < 0 ? "true" : def.substring(eq + 1));
+                }
+            }
+            return props;
+        }
+    }
+
+    /** Splits a user-supplied command (e.g. --maven3-cmd) into words; quotes group words. */
+    static final class CommandLine {
+        private static final Pattern WORD = Pattern.compile("\"([^\"]*)\"|'([^']*)'|(\\S+)");
+
+        private CommandLine() {}
+
+        /** Returns the words of a command string. */
+        static List<String> split(String command) {
+            List<String> words = new ArrayList<>();
+            Matcher m = WORD.matcher(command);
+            while (m.find()) {
+                words.add(
+                        m.group(1) != null
+                                ? m.group(1)
+                                : m.group(2) != null ? m.group(2) : m.group(3));
+            }
+            return words;
+        }
+    }
+
+    /**
+     * Per-project Java requirements: the minimum JDK that can run the migrated build, and the
+     * lowest compilation target that JDK still supports.
+     *
+     * @param buildJdk minimum JDK to run the build
+     * @param reasons why (one entry per contributing factor, highest first)
+     * @param toolchains whether maven-toolchains-plugin selects a separate compile JDK
+     * @param minimumSourceLevel lowest --source/--release accepted by {@code buildJdk}
+     */
+    record JavaRequirement(
+            int buildJdk, List<String> reasons, boolean toolchains, int minimumSourceLevel) {
+
+        /** Analyses the state; see {@link PluginCatalog#JAVA_REQUIREMENTS} for plugin data. */
+        static JavaRequirement analyze(ProjectState state) {
+            PomIndex index = state.poms();
+            boolean toolchains = index.all().stream().anyMatch(JavaRequirement::usesToolchains);
+            List<Need> needs = new ArrayList<>();
+            needs.add(
+                    new Need(
+                            Target.MAVEN_MIN_JAVA,
+                            "Maven "
+                                    + Target.MAVEN_VERSION
+                                    + " requires Java "
+                                    + Target.MAVEN_MIN_JAVA));
+            for (Pom pom : index.all()) {
+                PropertyResolver props = index.properties(pom);
+                if (!toolchains) {
+                    needs.addAll(compileNeeds(pom, props));
+                }
+                needs.addAll(pluginNeeds(pom, props));
+            }
+            int jdk = needs.stream().mapToInt(Need::java).max().orElse(Target.MAVEN_MIN_JAVA);
+            List<String> reasons = new ArrayList<>();
+            needs.stream()
+                    .filter(n -> n.java() > Target.MAVEN_MIN_JAVA)
+                    .sorted((a, b) -> Integer.compare(b.java(), a.java()))
+                    .forEach(n -> reasons.add(n.reason()));
+            reasons.add(needs.get(0).reason());
+            return new JavaRequirement(
+                    jdk, List.copyOf(reasons), toolchains, JavaVersions.minimumSourceLevel(jdk));
+        }
+
+        /** One factor that requires a Java version, with a human-readable reason. */
+        private record Need(int java, String reason) {}
+
+        private static boolean usesToolchains(Pom pom) {
+            return pom.plugins().stream()
+                    .anyMatch(
+                            p -> !p.managed() && "maven-toolchains-plugin".equals(p.artifactId()));
+        }
+
+        /** The build JDK must be able to compile for the declared release/source/target. */
+        private static List<Need> compileNeeds(Pom pom, PropertyResolver props) {
+            List<Need> needs = new ArrayList<>();
+            for (CompileLevel level : CompileLevel.find(pom)) {
+                JavaVersions.feature(props.resolve(level.value()))
+                        .ifPresent(f ->
+                                needs.add(
+                                        new Need(
+                                                f,
+                                                pom.path()
+                                                        + " compiles for Java "
+                                                        + f
+                                                        + " ("
+                                                        + level.description()
+                                                        + ")")));
+            }
+            return needs;
+        }
+
+        /** Plugin versions with a known Java requirement (PluginCatalog.JAVA_REQUIREMENTS). */
+        private static List<Need> pluginNeeds(Pom pom, PropertyResolver props) {
+            List<Need> needs = new ArrayList<>();
+            for (PluginRef plugin : pom.plugins()) {
+                Optional<String> version = plugin.version().map(props::resolve);
+                int required =
+                        version.map(v -> PluginCatalog.requiredJava(plugin.key(), v)).orElse(0);
+                if (required > 0) {
+                    needs.add(
+                            new Need(
+                                    required,
+                                    plugin.key()
+                                            + ":"
+                                            + version.get()
+                                            + " requires Java "
+                                            + required));
+                }
+            }
+            return needs;
+        }
+    }
+
+    /**
+     * A compilation level declaration (release, source or target) in a POM.
+     *
+     * @param element the element holding the value
+     * @param value the raw value (may be an expression)
+     * @param description e.g. "property maven.compiler.release"
+     */
+    record CompileLevel(XmlElement element, String value, String description) {
+        private static final List<String> PROPERTIES =
+                List.of(
+                        "maven.compiler.release",
+                        "maven.compiler.source",
+                        "maven.compiler.target",
+                        "maven.compiler.testRelease",
+                        "maven.compiler.testSource",
+                        "maven.compiler.testTarget");
+        private static final List<String> CONFIG =
+                List.of("release", "source", "target", "testRelease", "testSource", "testTarget");
+
+        /**
+         * Finds the compile levels declared in a POM: properties and compiler plugin configuration.
+         */
+        static List<CompileLevel> find(Pom pom) {
+            List<CompileLevel> result = new ArrayList<>();
+            for (XmlElement base : pom.modelBases()) {
+                base.child("properties")
+                        .ifPresent(props -> {
+                            for (String name : PROPERTIES) {
+                                props.child(name)
+                                        .ifPresent(e ->
+                                                result.add(
+                                                        new CompileLevel(
+                                                                e, e.text(), "property " + name)));
+                            }
+                        });
+            }
+            for (PluginRef plugin : pom.plugins()) {
+                if (!"maven-compiler-plugin".equals(plugin.artifactId())) {
+                    continue;
+                }
+                List<XmlElement> configs = new ArrayList<>();
+                plugin.element().child("configuration").ifPresent(configs::add);
+                plugin.element()
+                        .child("executions")
+                        .ifPresent(ex ->
+                                ex.children("execution")
+                                        .forEach(e ->
+                                                e.child("configuration").ifPresent(configs::add)));
+                for (XmlElement config : configs) {
+                    for (String name : CONFIG) {
+                        config.child(name)
+                                .ifPresent(e ->
+                                        result.add(
+                                                new CompileLevel(
+                                                        e,
+                                                        e.text(),
+                                                        "maven-compiler-plugin <" + name + ">")));
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    // =============================================================================================
+    // 7. XML - lossless reading and span-based editing
+    //
+    // Why not javax.xml (DOM/StAX)? Those parsers drop or normalise the XML declaration, attribute
+    // quoting and order, whitespace inside tags, entity references and (with a Transformer) the
+    // indentation. Here the document is kept as the original string; the parser only records the
+    // character offsets of elements and attributes, and edits replace exact spans of that string.
+    // Everything outside an edited span therefore stays byte-identical.
+    // =============================================================================================
+
+    /** Thrown for XML that cannot be read; carries a human-readable location. */
+    static final class XmlParseException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        XmlParseException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * One attribute of a start tag.
+     *
+     * @param name the qualified attribute name as written (e.g. {@code xsi:schemaLocation})
+     * @param value the attribute value with entity references decoded
+     * @param start offset of the first character of the attribute name
+     * @param valueStart offset of the first character inside the quotes
+     * @param valueEnd offset of the closing quote
+     */
+    record XmlAttribute(String name, String value, int start, int valueStart, int valueEnd) {}
+
+    /**
+     * An element of a parsed document with the offsets needed for editing. Instances are created by
+     * {@link XmlDocument#parse} and are immutable afterwards.
+     */
+    static final class XmlElement {
+        private final XmlDocument document;
+        private final XmlElement parent;
+        private final String name;
+        private final int start;
+        private final List<XmlAttribute> attributes = new ArrayList<>();
+        private final List<XmlElement> children = new ArrayList<>();
+        private int startTagEnd;
+        private int contentEnd;
+        private int end;
+        private boolean selfClosing;
+
+        /** Creates an element; offsets other than {@code start} are filled in by the parser. */
+        XmlElement(XmlDocument document, XmlElement parent, String name, int start) {
+            this.document = document;
+            this.parent = parent;
+            this.name = name;
+            this.start = start;
+        }
+
+        /** Returns the element name as written. */
+        String name() {
+            return name;
+        }
+
+        /** Returns the parent element, empty for the root. */
+        Optional<XmlElement> parent() {
+            return Optional.ofNullable(parent);
+        }
+
+        /** Returns the offset of {@code <}. */
+        int start() {
+            return start;
+        }
+
+        /** Returns the offset just after the {@code >} of the start tag. */
+        int startTagEnd() {
+            return startTagEnd;
+        }
+
+        /**
+         * Returns the offset of the {@code <} of the end tag (equals startTagEnd if self-closing).
+         */
+        int contentEnd() {
+            return contentEnd;
+        }
+
+        /** Returns the offset just after the element (after the end tag). */
+        int end() {
+            return end;
+        }
+
+        /** Returns whether the element was written as {@code <name/>}. */
+        boolean selfClosing() {
+            return selfClosing;
+        }
+
+        /** Returns the owning document. */
+        XmlDocument document() {
+            return document;
+        }
+
+        /** Returns the attributes in document order. */
+        List<XmlAttribute> attributes() {
+            return Collections.unmodifiableList(attributes);
+        }
+
+        /** Returns the attribute with the given qualified name. */
+        Optional<XmlAttribute> attribute(String qualifiedName) {
+            return attributes.stream().filter(a -> a.name().equals(qualifiedName)).findFirst();
+        }
+
+        /** Returns all child elements in document order. */
+        List<XmlElement> children() {
+            return Collections.unmodifiableList(children);
+        }
+
+        /** Returns the child elements with the given name in document order. */
+        List<XmlElement> children(String childName) {
+            return children.stream().filter(c -> c.name.equals(childName)).toList();
+        }
+
+        /** Returns the first child element with the given name. */
+        Optional<XmlElement> child(String childName) {
+            return children.stream().filter(c -> c.name.equals(childName)).findFirst();
+        }
+
+        /** Follows a path of child names, e.g. {@code child("build", "plugins")}. */
+        Optional<XmlElement> child(String first, String... more) {
+            Optional<XmlElement> current = child(first);
+            for (String next : more) {
+                current = current.flatMap(e -> e.child(next));
+            }
+            return current;
+        }
+
+        /** Returns the trimmed text of the named child, or empty if absent or blank. */
+        Optional<String> childText(String childName) {
+            return child(childName).map(XmlElement::text).filter(t -> !t.isEmpty());
+        }
+
+        /** Returns the raw characters between the start and end tag. */
+        String rawContent() {
+            return document.text().substring(startTagEnd, contentEnd);
+        }
+
+        /**
+         * Returns the decoded, trimmed text content (text and CDATA, comments skipped). For an
+         * element with child elements this is the concatenation of its direct text only.
+         */
+        String text() {
+            return XmlText.decodeContent(rawContent()).trim();
+        }
+
+        /** Returns the element's source text including its tags. */
+        String source() {
+            return document.text().substring(start, end);
+        }
+
+        /** Returns the slash-separated path from the root, e.g. {@code project/build/plugins}. */
+        String path() {
+            return parent == null ? name : parent.path() + "/" + name;
+        }
+
+        /** Returns all descendant elements (depth-first, document order), excluding this one. */
+        List<XmlElement> descendants() {
+            List<XmlElement> result = new ArrayList<>();
+            for (XmlElement child : children) {
+                result.add(child);
+                result.addAll(child.descendants());
+            }
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "<" + name + "> at offset " + start;
+        }
+    }
+
+    /** XML text decoding and encoding helpers. */
+    static final class XmlText {
+        /** One part of element content: CDATA (group 1), comment/PI/tag, or text (group 2). */
+        private static final Pattern CONTENT_PART =
+                Pattern.compile(
+                        "<!\\[CDATA\\[(.*?)(?:]]>|$)|<!--.*?(?:-->|$)|<[^>]*>?|([^<]+)",
+                        Pattern.DOTALL);
+
+        private static final Pattern ENTITY =
+                Pattern.compile("&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);");
+
+        private XmlText() {}
+
+        /** Decodes the five predefined entities and character references; others are kept. */
+        static String decodeEntities(String raw) {
+            if (raw.indexOf('&') < 0) {
+                return raw;
+            }
+            Matcher m = ENTITY.matcher(raw);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                String e = m.group(1);
+                String replacement =
+                        switch (e) {
+                            case "lt" -> "<";
+                            case "gt" -> ">";
+                            case "amp" -> "&";
+                            case "quot" -> "\"";
+                            case "apos" -> "'";
+                            default ->
+                                    e.startsWith("#x")
+                                            ? new String(
+                                                    Character.toChars(
+                                                            Integer.parseInt(e.substring(2), 16)))
+                                            : new String(
+                                                    Character.toChars(
+                                                            Integer.parseInt(e.substring(1))));
+                        };
+                m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        }
+
+        /**
+         * Decodes element content: text and CDATA are kept, comments, PIs and child tags dropped.
+         */
+        static String decodeContent(String raw) {
+            StringBuilder sb = new StringBuilder();
+            Matcher m = CONTENT_PART.matcher(raw);
+            while (m.find()) {
+                if (m.group(1) != null) {
+                    sb.append(m.group(1));
+                } else if (m.group(2) != null) {
+                    sb.append(decodeEntities(m.group(2)));
+                }
+            }
+            return sb.toString();
+        }
+
+        /** Escapes text for use as element content. */
+        static String escapeText(String text) {
+            return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        }
+
+        /** Escapes text for use inside a double-quoted attribute value. */
+        static String escapeAttribute(String text) {
+            return escapeText(text).replace("\"", "&quot;");
+        }
+    }
+
+    /**
+     * A parsed XML document: the original text plus an element tree with offsets. Formatting
+     * conventions (line ending, indentation unit) are detected once for use by edits.
+     */
+    static final class XmlDocument {
+        private final String text;
+        private final String lineEnding;
+        private XmlElement root;
+
+        private XmlDocument(String text) {
+            this.text = text;
+            this.lineEnding = LineEndings.detect(text);
+        }
+
+        /**
+         * Parses the text. Supports the XML declaration, processing instructions, comments, CDATA,
+         * a DOCTYPE (skipped), elements and attributes. Namespace prefixes are kept as part of the
+         * name. Fails on malformed input instead of guessing.
+         *
+         * @param text the document text
+         * @param description used in error messages (usually the file path)
+         * @return the parsed document
+         * @throws XmlParseException if the text is not well-formed
+         */
+        static XmlDocument parse(String text, String description) {
+            XmlDocument doc = new XmlDocument(text);
+            doc.root = new XmlParser(doc, description).parseRoot();
+            return doc;
+        }
+
+        /** Returns the original text. */
+        String text() {
+            return text;
+        }
+
+        /** Returns the root element. */
+        XmlElement root() {
+            return root;
+        }
+
+        /** Returns the dominant line ending of the document. */
+        String lineEnding() {
+            return lineEnding;
+        }
+
+        /** Returns the offset of the start of the line containing {@code offset}. */
+        int lineStart(int offset) {
+            int nl = text.lastIndexOf('\n', offset - 1);
+            return nl + 1;
+        }
+
+        /** Returns the 1-based line number of an offset (for messages). */
+        int lineOf(int offset) {
+            int line = 1;
+            for (int i = 0; i < offset && i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    line++;
+                }
+            }
+            return line;
+        }
+
+        /** Returns the leading whitespace of the line on which the element starts. */
+        String indentOf(XmlElement element) {
+            int ls = lineStart(element.start());
+            int i = ls;
+            while (i < text.length() && (text.charAt(i) == ' ' || text.charAt(i) == '\t')) {
+                i++;
+            }
+            return text.substring(ls, i);
+        }
+
+        /**
+         * Returns the indentation unit: the indentation of the root's first child if it starts on
+         * its own line, a tab if that indentation uses tabs, otherwise four spaces.
+         */
+        String indentUnit() {
+            for (XmlElement child : root.children()) {
+                String indent = indentOf(child);
+                String rootIndent = indentOf(root);
+                if (indent.startsWith(rootIndent) && indent.length() > rootIndent.length()) {
+                    String unit = indent.substring(rootIndent.length());
+                    return unit.contains("\t") ? "\t" : unit;
+                }
+            }
+            return "    ";
+        }
+
+        /** Returns whether the element is the only thing on its line(s) apart from whitespace. */
+        boolean standsOnOwnLine(XmlElement element) {
+            int ls = lineStart(element.start());
+            return text.substring(ls, element.start()).isBlank();
+        }
+    }
+
+    /** Recursive-descent XML reader used by {@link XmlDocument#parse}. */
+    private static final class XmlParser {
+        private final XmlDocument doc;
+        private final String text;
+        private final String description;
+        private int pos;
+
+        XmlParser(XmlDocument doc, String description) {
+            this.doc = doc;
+            this.text = doc.text();
+            this.description = description;
+        }
+
+        XmlElement parseRoot() {
+            if (text.startsWith("﻿")) {
+                pos = 1;
+            }
+            skipMisc();
+            if (pos >= text.length() || text.charAt(pos) != '<') {
+                throw error("expected the root element");
+            }
+            XmlElement root = parseElement(null);
+            skipMisc();
+            if (pos < text.length()) {
+                throw error("unexpected content after the root element");
+            }
+            return root;
+        }
+
+        private void skipMisc() {
+            while (pos < text.length()) {
+                char c = text.charAt(pos);
+                if (Character.isWhitespace(c)) {
+                    pos++;
+                } else if (text.startsWith("<?", pos)) {
+                    pos = expectEnd("?>", "processing instruction");
+                } else if (text.startsWith("<!--", pos)) {
+                    pos = expectEnd("-->", "comment");
+                } else if (text.startsWith("<!DOCTYPE", pos)) {
+                    skipDoctype();
+                } else {
+                    return;
+                }
+            }
+        }
+
+        private void skipDoctype() {
+            int depth = 0;
+            while (pos < text.length()) {
+                char c = text.charAt(pos);
+                pos++;
+                if (c == '[') {
+                    depth++;
+                } else if (c == ']') {
+                    depth--;
+                } else if (c == '>' && depth <= 0) {
+                    return;
+                }
+            }
+            throw error("unterminated DOCTYPE");
+        }
+
+        private int expectEnd(String terminator, String what) {
+            int close = text.indexOf(terminator, pos);
+            if (close < 0) {
+                throw error("unterminated " + what);
+            }
+            return close + terminator.length();
+        }
+
+        private XmlElement parseElement(XmlElement parent) {
+            int start = pos;
+            pos++; // '<'
+            String name = readName();
+            XmlElement element = new XmlElement(doc, parent, name, start);
+            readAttributes(element);
+            if (text.startsWith("/>", pos)) {
+                pos += 2;
+                element.selfClosing = true;
+                element.startTagEnd = pos;
+                element.contentEnd = pos;
+                element.end = pos;
+                return element;
+            }
+            if (pos >= text.length() || text.charAt(pos) != '>') {
+                throw error("malformed start tag <" + name + ">");
+            }
+            pos++;
+            element.startTagEnd = pos;
+            parseContent(element);
+            return element;
+        }
+
+        private void parseContent(XmlElement element) {
+            while (true) {
+                int lt = text.indexOf('<', pos);
+                if (lt < 0) {
+                    throw error("missing end tag </" + element.name + ">");
+                }
+                pos = lt;
+                if (text.startsWith("</", pos)) {
+                    parseEndTag(element);
+                    return;
+                }
+                if (!skipNonElement()) {
+                    element.children.add(parseElement(element));
+                }
+            }
+        }
+
+        /** Skips a comment, CDATA section or PI at the cursor; false if an element starts there. */
+        private boolean skipNonElement() {
+            if (text.startsWith("<!--", pos)) {
+                pos = expectEnd("-->", "comment");
+            } else if (text.startsWith("<![CDATA[", pos)) {
+                pos = expectEnd("]]>", "CDATA section");
+            } else if (text.startsWith("<?", pos)) {
+                pos = expectEnd("?>", "processing instruction");
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        private void parseEndTag(XmlElement element) {
+            element.contentEnd = pos;
+            pos += 2;
+            String endName = readName();
+            skipWhitespace();
+            if (!endName.equals(element.name)) {
+                throw error("end tag </" + endName + "> does not match <" + element.name + ">");
+            }
+            if (pos >= text.length() || text.charAt(pos) != '>') {
+                throw error("malformed end tag </" + endName + ">");
+            }
+            pos++;
+            element.end = pos;
+        }
+
+        private void readAttributes(XmlElement element) {
+            while (true) {
+                skipWhitespace();
+                if (pos >= text.length()) {
+                    throw error("unterminated start tag <" + element.name + ">");
+                }
+                if (text.charAt(pos) == '>' || text.startsWith("/>", pos)) {
+                    return;
+                }
+                element.attributes.add(readAttribute(pos));
+            }
+        }
+
+        /** Reads {@code name="value"} (or single quotes) starting at {@code attrStart}. */
+        private XmlAttribute readAttribute(int attrStart) {
+            String attrName = readName();
+            skipWhitespace();
+            if (pos >= text.length() || text.charAt(pos) != '=') {
+                throw error("attribute " + attrName + " has no value");
+            }
+            pos++;
+            skipWhitespace();
+            char quote = pos < text.length() ? text.charAt(pos) : 0;
+            if (quote != '"' && quote != '\'') {
+                throw error("attribute " + attrName + " value is not quoted");
+            }
+            int valueStart = pos + 1;
+            int valueEnd = text.indexOf(quote, valueStart);
+            if (valueEnd < 0) {
+                throw error("unterminated attribute value of " + attrName);
+            }
+            pos = valueEnd + 1;
+            String value = XmlText.decodeEntities(text.substring(valueStart, valueEnd));
+            return new XmlAttribute(attrName, value, attrStart, valueStart, valueEnd);
+        }
+
+        private String readName() {
+            int s = pos;
+            while (pos < text.length()) {
+                char c = text.charAt(pos);
+                if (Character.isWhitespace(c) || c == '>' || c == '/' || c == '=' || c == '<') {
+                    break;
+                }
+                pos++;
+            }
+            if (s == pos) {
+                throw error("expected a name");
+            }
+            return text.substring(s, pos);
+        }
+
+        private void skipWhitespace() {
+            while (pos < text.length() && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        private XmlParseException error(String message) {
+            return new XmlParseException(
+                    description + ": malformed XML at line " + doc.lineOf(pos) + ": " + message);
+        }
+    }
+
+    /**
+     * A set of non-overlapping replacements on a string. Edits are collected and applied at once;
+     * overlapping edits indicate a bug in a rule and fail loudly.
+     */
+    static final class TextEdits {
+        private final String text;
+        private final List<Edit> edits = new ArrayList<>();
+
+        private record Edit(int start, int end, String replacement, int order) {}
+
+        /** Creates an empty edit set for the given text. */
+        TextEdits(String text) {
+            this.text = text;
+        }
+
+        /** Replaces the characters {@code [start, end)}. */
+        TextEdits replace(int start, int end, String replacement) {
+            if (start < 0 || end < start || end > text.length()) {
+                throw new IllegalArgumentException("invalid edit range " + start + ".." + end);
+            }
+            edits.add(new Edit(start, end, replacement, edits.size()));
+            return this;
+        }
+
+        /** Inserts text at an offset. Several inserts at one offset keep their call order. */
+        TextEdits insert(int offset, String insertion) {
+            return replace(offset, offset, insertion);
+        }
+
+        /** Returns whether no edit was recorded. */
+        boolean isEmpty() {
+            return edits.isEmpty();
+        }
+
+        /** Applies all edits and returns the new text. */
+        String apply() {
+            List<Edit> sorted = new ArrayList<>(edits);
+            sorted.sort((a, b) ->
+                    a.start() != b.start()
+                            ? Integer.compare(a.start(), b.start())
+                            : Integer.compare(a.order(), b.order()));
+            StringBuilder sb = new StringBuilder(text.length() + 256);
+            int cursor = 0;
+            for (Edit e : sorted) {
+                if (e.start() < cursor) {
+                    throw new IllegalStateException(
+                            "overlapping text edits at offset " + e.start());
+                }
+                sb.append(text, cursor, e.start()).append(e.replacement());
+                cursor = e.end();
+            }
+            sb.append(text, cursor, text.length());
+            return sb.toString();
+        }
+    }
+
+    /**
+     * A small XML fragment to insert, rendered with the target document's indentation and line
+     * ending. Either a text element ({@code <name>text</name>}) or a container of children.
+     *
+     * @param name element name
+     * @param text text content (escaped when rendered), empty for containers
+     * @param children child fragments
+     */
+    record XmlSnippet(String name, String text, List<XmlSnippet> children) {
+
+        /** Creates {@code <name>text</name>}. */
+        static XmlSnippet text(String name, String text) {
+            return new XmlSnippet(name, text, List.of());
+        }
+
+        /** Creates a container element with the given children. */
+        static XmlSnippet of(String name, XmlSnippet... children) {
+            return new XmlSnippet(name, "", List.of(children));
+        }
+
+        /** Creates a container element with the given children. */
+        static XmlSnippet of(String name, List<XmlSnippet> children) {
+            return new XmlSnippet(name, "", List.copyOf(children));
+        }
+
+        /** Renders the snippet; the first line is not indented (the caller positions it). */
+        String render(String indent, String unit, String lineEnding) {
+            if (children.isEmpty()) {
+                return "<" + name + ">" + XmlText.escapeText(text) + "</" + name + ">";
+            }
+            StringBuilder sb = new StringBuilder("<").append(name).append('>');
+            for (XmlSnippet child : children) {
+                sb.append(lineEnding)
+                        .append(indent)
+                        .append(unit)
+                        .append(child.render(indent + unit, unit, lineEnding));
+            }
+            return sb.append(lineEnding)
+                    .append(indent)
+                    .append("</")
+                    .append(name)
+                    .append('>')
+                    .toString();
+        }
+    }
+
+    /**
+     * Formatting-preserving edit operations on a parsed document. Each method records edits in a
+     * {@link TextEdits}; nothing outside the affected spans changes.
+     */
+    static final class XmlEdit {
+        private XmlEdit() {}
+
+        /**
+         * Removes an element. When it stands on its own line(s) the whole line(s) including the
+         * line break are removed, so no blank line remains; otherwise just the element and the
+         * whitespace directly before it.
+         */
+        static void remove(TextEdits edits, XmlElement element) {
+            XmlDocument doc = element.document();
+            String text = doc.text();
+            int from = element.start();
+            int to = element.end();
+            if (doc.standsOnOwnLine(element)) {
+                int lineEnd = indexOfLineEnd(text, to);
+                if (text.substring(to, lineEnd).isBlank()) {
+                    from = doc.lineStart(element.start());
+                    to = lineEnd < text.length() ? lineEnd + 1 : lineEnd;
+                }
+            } else {
+                while (from > 0
+                        && (text.charAt(from - 1) == ' ' || text.charAt(from - 1) == '\t')) {
+                    from--;
+                }
+            }
+            edits.replace(from, to, "");
+        }
+
+        private static int indexOfLineEnd(String text, int from) {
+            int nl = text.indexOf('\n', from);
+            return nl < 0 ? text.length() : nl;
+        }
+
+        /**
+         * Replaces the text of an element without child elements. Whitespace around the old value
+         * inside the tags is kept; a self-closing element is expanded.
+         */
+        static void setText(TextEdits edits, XmlElement element, String value) {
+            String escaped = XmlText.escapeText(value);
+            if (element.selfClosing()) {
+                int slash = element.document().text().lastIndexOf("/>", element.end());
+                edits.replace(slash, element.end(), ">" + escaped + "</" + element.name() + ">");
+                return;
+            }
+            String raw = element.rawContent();
+            int lead = 0;
+            while (lead < raw.length() && Character.isWhitespace(raw.charAt(lead))) {
+                lead++;
+            }
+            int trail = raw.length();
+            while (trail > lead && Character.isWhitespace(raw.charAt(trail - 1))) {
+                trail--;
+            }
+            edits.replace(element.startTagEnd() + lead, element.startTagEnd() + trail, escaped);
+        }
+
+        /** Renames an element in its start and end tag. */
+        static void rename(TextEdits edits, XmlElement element, String newName) {
+            edits.replace(
+                    element.start() + 1, element.start() + 1 + element.name().length(), newName);
+            if (!element.selfClosing()) {
+                int nameStart = element.contentEnd() + 2;
+                edits.replace(nameStart, nameStart + element.name().length(), newName);
+            }
+        }
+
+        /** Sets an attribute value, adding the attribute after the last one when absent. */
+        static void setAttribute(TextEdits edits, XmlElement element, String name, String value) {
+            Optional<XmlAttribute> existing = element.attribute(name);
+            if (existing.isPresent()) {
+                edits.replace(
+                        existing.get().valueStart(),
+                        existing.get().valueEnd(),
+                        XmlText.escapeAttribute(value));
+                return;
+            }
+            int insertAt =
+                    element.attributes().isEmpty()
+                            ? element.start() + 1 + element.name().length()
+                            : element.attributes().get(element.attributes().size() - 1).valueEnd()
+                                    + 1;
+            edits.insert(insertAt, " " + name + "=\"" + XmlText.escapeAttribute(value) + "\"");
+        }
+
+        /** Removes an attribute together with the whitespace before it. */
+        static void removeAttribute(TextEdits edits, XmlElement element, XmlAttribute attribute) {
+            String text = element.document().text();
+            int from = attribute.start();
+            while (from > 0 && Character.isWhitespace(text.charAt(from - 1))) {
+                from--;
+            }
+            edits.replace(from, attribute.valueEnd() + 1, "");
+        }
+
+        /**
+         * Inserts a child element at a position. The indentation of existing children is reused;
+         * without children one indentation unit is added to the parent's indentation. A
+         * self-closing or empty parent is expanded.
+         */
+        static void insertChild(
+                TextEdits edits, XmlElement parent, XmlSnippet snippet, Position position) {
+            XmlDocument doc = parent.document();
+            String nl = doc.lineEnding();
+            String unit = doc.indentUnit();
+            String parentIndent = doc.indentOf(parent);
+            String childIndent =
+                    parent.children().isEmpty()
+                            ? parentIndent + unit
+                            : doc.indentOf(parent.children().get(0));
+            String rendered = snippet.render(childIndent, unit, nl);
+            if (parent.selfClosing()) {
+                int slash = doc.text().lastIndexOf("/>", parent.end());
+                edits.replace(
+                        slash,
+                        parent.end(),
+                        ">"
+                                + nl
+                                + childIndent
+                                + rendered
+                                + nl
+                                + parentIndent
+                                + "</"
+                                + parent.name()
+                                + ">");
+            } else if (parent.children().isEmpty()) {
+                if (parent.rawContent().isBlank()) {
+                    edits.replace(
+                            parent.startTagEnd(),
+                            parent.contentEnd(),
+                            nl + childIndent + rendered + nl + parentIndent);
+                } else {
+                    edits.insert(parent.startTagEnd(), nl + childIndent + rendered);
+                }
+            } else {
+                insertAmongChildren(edits, parent, position, childIndent + rendered, nl);
+            }
+        }
+
+        private static void insertAmongChildren(
+                TextEdits edits,
+                XmlElement parent,
+                Position position,
+                String indentedText,
+                String nl) {
+            List<XmlElement> children = parent.children();
+            XmlElement anchor =
+                    switch (position.kind()) {
+                        case FIRST -> children.get(0);
+                        case LAST -> children.get(children.size() - 1);
+                        case AFTER, BEFORE -> position.sibling().orElseThrow();
+                    };
+            boolean before =
+                    position.kind() == Position.Kind.FIRST
+                            || position.kind() == Position.Kind.BEFORE;
+            XmlDocument doc = parent.document();
+            if (!before) {
+                edits.insert(anchor.end(), nl + indentedText);
+            } else if (doc.standsOnOwnLine(anchor)) {
+                edits.insert(doc.lineStart(anchor.start()), indentedText + nl);
+            } else {
+                edits.insert(anchor.start(), indentedText.strip() + " ");
+            }
+        }
+    }
+
+    /**
+     * Where to insert a child element.
+     *
+     * @param kind first, last, after or before a sibling
+     * @param sibling the reference sibling for AFTER and BEFORE
+     */
+    record Position(Kind kind, Optional<XmlElement> sibling) {
+        /** Position kinds. */
+        enum Kind {
+            FIRST,
+            LAST,
+            AFTER,
+            BEFORE
+        }
+
+        /** As the last child. */
+        static Position last() {
+            return new Position(Kind.LAST, Optional.empty());
+        }
+
+        /** Right after a sibling. */
+        static Position after(XmlElement sibling) {
+            return new Position(Kind.AFTER, Optional.of(sibling));
+        }
+
+        /** Right before a sibling. */
+        static Position before(XmlElement sibling) {
+            return new Position(Kind.BEFORE, Optional.of(sibling));
+        }
+
+        /** Before the first child with one of the names, else last. */
+        static Position beforeFirstOf(XmlElement parent, String... names) {
+            Set<String> set = Set.of(names);
+            return parent.children().stream()
+                    .filter(c -> set.contains(c.name()))
+                    .findFirst()
+                    .map(Position::before)
+                    .orElse(last());
+        }
+    }
+
+    // =============================================================================================
+    // 8. SUPPORT - text formats, versions, diff, JSON
+    // =============================================================================================
+
+    /** Line ending detection. */
+    static final class LineEndings {
+        private LineEndings() {}
+
+        /**
+         * Returns "\r\n" if CRLF line breaks dominate, otherwise "\n" (also for no line breaks).
+         */
+        static String detect(String text) {
+            int crlf = 0;
+            int lf = 0;
+            for (int i = 0; i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    if (i > 0 && text.charAt(i - 1) == '\r') {
+                        crlf++;
+                    } else {
+                        lf++;
+                    }
+                }
+            }
+            return crlf > lf ? "\r\n" : "\n";
+        }
+
+        /** Converts all line breaks of a text to the given line ending. */
+        static String convert(String text, String lineEnding) {
+            String lf = text.replace("\r\n", "\n");
+            return "\n".equals(lineEnding) ? lf : lf.replace("\n", lineEnding);
+        }
+    }
+
+    /**
+     * How a text file is stored on disk, so it can be written back the same way.
+     *
+     * @param charset the character encoding
+     * @param bom whether the file starts with a byte-order mark
+     */
+    record TextFormat(Charset charset, boolean bom) {
+        /** UTF-8 without BOM, used for files the script creates. */
+        static final TextFormat UTF8 = new TextFormat(StandardCharsets.UTF_8, /* bom= */ false);
+    }
+
+    /**
+     * The content of a text file as the rules see it.
+     *
+     * @param text the decoded text without BOM
+     * @param format the on-disk encoding
+     * @param executable whether the file is (or must become) executable
+     */
+    record FileContent(String text, TextFormat format, boolean executable) {
+
+        /** Returns a copy with different text and the same format. */
+        FileContent withText(String newText) {
+            return new FileContent(newText, format, executable);
+        }
+
+        /**
+         * Encodes the text with the original charset and BOM.
+         *
+         * @throws MigrationException if a character cannot be represented in the charset
+         */
+        byte[] encode(String path) {
+            CharsetEncoder encoder =
+                    format.charset()
+                            .newEncoder()
+                            .onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT);
+            ByteBuffer buffer;
+            try {
+                buffer = encoder.encode(CharBuffer.wrap(text));
+            } catch (CharacterCodingException e) {
+                throw new MigrationException(
+                        path + ": new content cannot be encoded as " + format.charset(), e);
+            }
+            byte[] bom = format.bom() ? TextCodec.bomFor(format.charset()) : new byte[0];
+            byte[] out = new byte[bom.length + buffer.remaining()];
+            System.arraycopy(bom, 0, out, 0, bom.length);
+            buffer.get(out, bom.length, buffer.remaining());
+            return out;
+        }
+    }
+
+    /** Decoding of file bytes with BOM and XML-declaration awareness. */
+    static final class TextCodec {
+        private static final Pattern XML_ENCODING =
+                Pattern.compile("<\\?xml[^>]*encoding\\s*=\\s*[\"']([A-Za-z0-9._:-]+)[\"']");
+        private static final byte[] UTF8_BOM = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        private static final byte[] UTF16LE_BOM = {(byte) 0xFF, (byte) 0xFE};
+        private static final byte[] UTF16BE_BOM = {(byte) 0xFE, (byte) 0xFF};
+
+        private TextCodec() {}
+
+        /**
+         * Decodes bytes strictly. The charset comes from the BOM, else (for XML) from the XML
+         * declaration, else UTF-8.
+         *
+         * @return the content, or empty if the bytes are not valid text in that charset
+         */
+        static Optional<FileContent> decode(byte[] bytes, boolean xml, boolean executable) {
+            Charset charset = StandardCharsets.UTF_8;
+            boolean bom = false;
+            int offset = 0;
+            if (startsWith(bytes, UTF8_BOM)) {
+                bom = true;
+                offset = 3;
+            } else if (startsWith(bytes, UTF16LE_BOM)) {
+                charset = StandardCharsets.UTF_16LE;
+                bom = true;
+                offset = 2;
+            } else if (startsWith(bytes, UTF16BE_BOM)) {
+                charset = StandardCharsets.UTF_16BE;
+                bom = true;
+                offset = 2;
+            } else if (xml) {
+                charset = declaredXmlCharset(bytes).orElse(StandardCharsets.UTF_8);
+            }
+            CharsetDecoder decoder =
+                    charset.newDecoder()
+                            .onMalformedInput(CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(CodingErrorAction.REPORT);
+            try {
+                String text =
+                        decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset))
+                                .toString();
+                return Optional.of(new FileContent(text, new TextFormat(charset, bom), executable));
+            } catch (CharacterCodingException e) {
+                return Optional.empty();
+            }
+        }
+
+        private static Optional<Charset> declaredXmlCharset(byte[] bytes) {
+            String head =
+                    new String(bytes, 0, Math.min(bytes.length, 256), StandardCharsets.ISO_8859_1);
+            Matcher m = XML_ENCODING.matcher(head);
+            if (!m.find()) {
+                return Optional.empty();
+            }
+            try {
+                return Optional.of(Charset.forName(m.group(1)));
+            } catch (IllegalArgumentException e) {
+                throw new MigrationException("Unsupported XML encoding '" + m.group(1) + "'", e);
+            }
+        }
+
+        /** Returns the byte-order mark bytes for a charset (UTF-8 unless UTF-16 LE/BE). */
+        static byte[] bomFor(Charset charset) {
+            if (charset.equals(StandardCharsets.UTF_16LE)) {
+                return UTF16LE_BOM.clone();
+            }
+            if (charset.equals(StandardCharsets.UTF_16BE)) {
+                return UTF16BE_BOM.clone();
+            }
+            return UTF8_BOM.clone();
+        }
+
+        private static boolean startsWith(byte[] bytes, byte[] prefix) {
+            if (bytes.length < prefix.length) {
+                return false;
+            }
+            for (int i = 0; i < prefix.length; i++) {
+                if (bytes[i] != prefix[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * A Maven version with Maven's ordering (a faithful subset of ComparableVersion): numbers
+     * compare numerically, qualifiers order as alpha < beta < milestone < rc < snapshot < release <
+     * sp, a missing part equals 0 (numbers) or the release qualifier (strings), and a number is
+     * newer than any qualifier at the same position.
+     */
+    static final class MavenVersion implements Comparable<MavenVersion> {
+        private static final List<String> QUALIFIERS =
+                List.of("alpha", "beta", "milestone", "rc", "snapshot", "", "sp");
+        private static final Pattern TOKEN = Pattern.compile("\\d+|[a-z]+");
+        private final String original;
+        private final List<Object> items;
+
+        private MavenVersion(String original, List<Object> items) {
+            this.original = original;
+            this.items = items;
+        }
+
+        /**
+         * Parses a version string; never fails. Tokens are runs of digits or of letters, so both
+         * separators ('.', '-', '_') and digit/letter transitions ("rc7") split items, as in
+         * Maven's ComparableVersion. Trailing zero/release items are dropped ("1.0" == "1").
+         */
+        static MavenVersion parse(String version) {
+            List<Object> items = new ArrayList<>();
+            Matcher m = TOKEN.matcher(version.trim().toLowerCase(Locale.ROOT));
+            while (m.find()) {
+                String token = m.group();
+                items.add(item(token, Character.isDigit(token.charAt(0))));
+            }
+            while (!items.isEmpty() && isNull(items.get(items.size() - 1))) {
+                items.remove(items.size() - 1);
+            }
+            return new MavenVersion(version.trim(), items);
+        }
+
+        private static Object item(String token, boolean numeric) {
+            if (numeric) {
+                return new BigInteger(token);
+            }
+            return switch (token) {
+                case "a" -> "alpha";
+                case "b" -> "beta";
+                case "m" -> "milestone";
+                case "cr" -> "rc";
+                case "ga", "final", "release" -> "";
+                default -> token;
+            };
+        }
+
+        private static boolean isNull(Object item) {
+            return item instanceof BigInteger n ? n.signum() == 0 : "".equals(item);
+        }
+
+        @Override
+        public int compareTo(MavenVersion other) {
+            int n = Math.max(items.size(), other.items.size());
+            for (int i = 0; i < n; i++) {
+                Object a = i < items.size() ? items.get(i) : null;
+                Object b = i < other.items.size() ? other.items.get(i) : null;
+                int c = compareItems(a, b);
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return 0;
+        }
+
+        private static int compareItems(Object a, Object b) {
+            if (a == null && b == null) {
+                return 0;
+            }
+            if (a == null) {
+                return -compareItems(b, null);
+            }
+            if (a instanceof BigInteger x) {
+                if (b == null) {
+                    return x.signum();
+                }
+                return b instanceof BigInteger y ? x.compareTo(y) : 1;
+            }
+            String s = (String) a;
+            if (b == null) {
+                return compareQualifiers(s, "");
+            }
+            return b instanceof String t ? compareQualifiers(s, t) : -1;
+        }
+
+        private static int compareQualifiers(String a, String b) {
+            int ia = QUALIFIERS.indexOf(a);
+            int ib = QUALIFIERS.indexOf(b);
+            int ra = ia >= 0 ? ia : QUALIFIERS.size();
+            int rb = ib >= 0 ? ib : QUALIFIERS.size();
+            if (ra != rb) {
+                return Integer.compare(ra, rb);
+            }
+            return ia >= 0 ? 0 : a.compareTo(b);
+        }
+
+        /** Returns whether this version is older than {@code other}. */
+        boolean isBefore(String other) {
+            return compareTo(parse(other)) < 0;
+        }
+
+        /** Returns the first numeric component, or -1. */
+        int major() {
+            return !items.isEmpty() && items.get(0) instanceof BigInteger n ? n.intValue() : -1;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof MavenVersion other && compareTo(other) == 0;
+        }
+
+        @Override
+        public int hashCode() {
+            return items.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return original;
+        }
+    }
+
+    /**
+     * A Maven version range as used by the Enforcer rules: a plain version means "at least",
+     * otherwise a comma-separated union of bracketed restrictions.
+     */
+    static final class VersionRange {
+        private static final Pattern RESTRICTION =
+                Pattern.compile("([\\[(])\\s*([^,\\])]*?)\\s*(?:,\\s*([^\\])]*?)\\s*)?([\\])])");
+        private final List<Restriction> restrictions;
+
+        private record Restriction(
+                Optional<MavenVersion> lower,
+                boolean lowerInclusive,
+                Optional<MavenVersion> upper,
+                boolean upperInclusive) {
+            boolean contains(MavenVersion v) {
+                boolean aboveLower =
+                        lower.map(l -> lowerInclusive ? v.compareTo(l) >= 0 : v.compareTo(l) > 0)
+                                .orElse(true);
+                boolean belowUpper =
+                        upper.map(u -> upperInclusive ? v.compareTo(u) <= 0 : v.compareTo(u) < 0)
+                                .orElse(true);
+                return aboveLower && belowUpper;
+            }
+        }
+
+        private VersionRange(List<Restriction> restrictions) {
+            this.restrictions = restrictions;
+        }
+
+        /** Parses a range; returns empty if the syntax is not understood. */
+        static Optional<VersionRange> parse(String spec) {
+            String s = spec.trim();
+            if (s.isEmpty() || s.contains("${")) {
+                return Optional.empty();
+            }
+            if (!s.startsWith("[") && !s.startsWith("(")) {
+                return Optional.of(
+                        new VersionRange(
+                                List.of(
+                                        new Restriction(
+                                                Optional.of(MavenVersion.parse(s)),
+                                                /* lowerInclusive= */ true,
+                                                Optional.empty(),
+                                                /* upperInclusive= */ false))));
+            }
+            List<Restriction> list = new ArrayList<>();
+            Matcher m = RESTRICTION.matcher(s);
+            int consumed = 0;
+            while (m.find()) {
+                if (!s.substring(consumed, m.start()).replace(",", "").isBlank()) {
+                    return Optional.empty();
+                }
+                boolean single = m.group(3) == null;
+                Optional<MavenVersion> lower = blankToEmpty(m.group(2));
+                Optional<MavenVersion> upper = single ? lower : blankToEmpty(m.group(3));
+                list.add(
+                        new Restriction(
+                                lower, "[".equals(m.group(1)), upper, "]".equals(m.group(4))));
+                consumed = m.end();
+            }
+            if (list.isEmpty() || !s.substring(consumed).isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(new VersionRange(list));
+        }
+
+        private static Optional<MavenVersion> blankToEmpty(String v) {
+            return v == null || v.isBlank() ? Optional.empty() : Optional.of(MavenVersion.parse(v));
+        }
+
+        /** Returns whether the version satisfies the range. */
+        boolean contains(MavenVersion version) {
+            return restrictions.stream().anyMatch(r -> r.contains(version));
+        }
+
+        /** Returns the smallest lower bound (inclusive or not), empty if unbounded below. */
+        Optional<MavenVersion> lowestLowerBound() {
+            return restrictions.stream()
+                    .map(Restriction::lower)
+                    .flatMap(Optional::stream)
+                    .min(MavenVersion::compareTo);
+        }
+    }
+
+    /** Java version numbers as written in POMs ("1.8", "8", "17", "21.0.1"). */
+    static final class JavaVersions {
+        private static final Pattern FEATURE = Pattern.compile("^(?:1\\.)?(\\d+)(?:[._].*)?$");
+
+        private JavaVersions() {}
+
+        /** Normalises to the feature number ("1.8" -> 8), or empty if not a plain version. */
+        static Optional<Integer> feature(String raw) {
+            String v = raw.trim();
+            Matcher m = FEATURE.matcher(v);
+            if (!m.matches()) {
+                return Optional.empty();
+            }
+            int n = Integer.parseInt(m.group(1));
+            if (v.startsWith("1.") && n == 0) {
+                return Optional.empty();
+            }
+            return Optional.of(n);
+        }
+
+        /**
+         * Lowest {@code --source}/{@code --release} a JDK accepts (JEP 182 retirement schedule;
+         * mirrors Maven's own {@code JdkSourceLevelSupport} in 4.0.0-rc-7).
+         */
+        static int minimumSourceLevel(int jdk) {
+            if (jdk <= 8) {
+                return 1;
+            }
+            if (jdk <= 11) {
+                return 6;
+            }
+            if (jdk <= 20) {
+                return 7;
+            }
+            return 8;
+        }
+
+        /** Formats a feature number in the style of an original value ("1.6" style stays "1.x"). */
+        static String formatLike(String original, int feature) {
+            return original.trim().startsWith("1.") && feature <= 8
+                    ? "1." + feature
+                    : Integer.toString(feature);
+        }
+    }
+
+    /** Unified diff (Myers algorithm) for --dry-run output. */
+    static final class UnifiedDiff {
+        private static final int CONTEXT = 3;
+
+        private UnifiedDiff() {}
+
+        /** Builds the diff of every file the migration changes, in path order. */
+        static String forResult(ProjectState before, MigrationResult result) {
+            StringBuilder sb = new StringBuilder();
+            for (String path : result.changedPaths()) {
+                Optional<String> old = before.text(path);
+                Optional<String> neu = result.finalState().text(path);
+                boolean oldBinary = before.exists(path) && old.isEmpty();
+                if (oldBinary && !result.finalState().exists(path)) {
+                    sb.append("--- a/")
+                            .append(path)
+                            .append('\n')
+                            .append("+++ /dev/null\n")
+                            .append("Binary file deleted\n");
+                    continue;
+                }
+                sb.append(diff(path, old, neu));
+            }
+            return sb.toString();
+        }
+
+        /** Returns the unified diff of two optional texts (empty = file absent). */
+        static String diff(String path, Optional<String> oldText, Optional<String> newText) {
+            List<String> a = oldText.map(UnifiedDiff::lines).orElse(List.of());
+            List<String> b = newText.map(UnifiedDiff::lines).orElse(List.of());
+            List<int[]> ops = myers(a, b);
+            if (ops.stream().allMatch(op -> op[0] == 0)) {
+                return "";
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("--- ").append(oldText.isPresent() ? "a/" + path : "/dev/null").append('\n');
+            sb.append("+++ ").append(newText.isPresent() ? "b/" + path : "/dev/null").append('\n');
+            appendHunks(sb, ops, a, b);
+            return sb.toString();
+        }
+
+        private static List<String> lines(String text) {
+            List<String> result = new ArrayList<>();
+            int start = 0;
+            for (int i = 0; i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    result.add(text.substring(start, i + 1));
+                    start = i + 1;
+                }
+            }
+            if (start < text.length()) {
+                result.add(text.substring(start));
+            }
+            return result;
+        }
+
+        /**
+         * Returns edit operations {type, aIndex, bIndex}; type 0 = equal, -1 = delete, 1 = insert.
+         */
+        private static List<int[]> myers(List<String> a, List<String> b) {
+            int max = a.size() + b.size();
+            int[] v = new int[2 * max + 2];
+            List<int[]> trace = new ArrayList<>();
+            boolean done = false;
+            for (int d = 0; d <= max && !done; d++) {
+                trace.add(v.clone());
+                done = extendPaths(a, b, v, d);
+            }
+            return backtrack(trace, a.size(), b.size(), max);
+        }
+
+        /** Runs round {@code d} of Myers' algorithm; returns true when the end is reached. */
+        private static boolean extendPaths(List<String> a, List<String> b, int[] v, int d) {
+            int max = (v.length - 2) / 2;
+            for (int k = -d; k <= d; k += 2) {
+                int x = stepsDown(v, k, d, max) ? v[k + 1 + max] : v[k - 1 + max] + 1;
+                int y = x - k;
+                while (x < a.size() && y < b.size() && a.get(x).equals(b.get(y))) {
+                    x++;
+                    y++;
+                }
+                v[k + max] = x;
+                if (x >= a.size() && y >= b.size()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Myers' choice for diagonal {@code k} in round {@code d}: move down (an insertion) when at
+         * the lower edge, or when the diagonal above reached further than the one below.
+         */
+        private static boolean stepsDown(int[] v, int k, int d, int max) {
+            return k == -d || aboveIsFurther(v, k, d, max);
+        }
+
+        /** True when diagonal k+1 reached further than k-1 (and k is not the upper edge). */
+        private static boolean aboveIsFurther(int[] v, int k, int d, int max) {
+            return k != d && v[k - 1 + max] < v[k + 1 + max];
+        }
+
+        private static List<int[]> backtrack(List<int[]> trace, int n, int m, int max) {
+            List<int[]> ops = new ArrayList<>();
+            int x = n;
+            int y = m;
+            for (int d = trace.size() - 1; d >= 0; d--) {
+                int[] v = trace.get(d);
+                int k = x - y;
+                int prevK = stepsDown(v, k, d, max) ? k + 1 : k - 1;
+                int prevX = d == 0 ? 0 : v[prevK + max];
+                int prevY = prevX - prevK;
+                while (x > prevX && y > prevY) {
+                    ops.add(new int[] {0, x - 1, y - 1});
+                    x--;
+                    y--;
+                }
+                if (d > 0) {
+                    ops.add(x == prevX ? new int[] {1, x, y - 1} : new int[] {-1, x - 1, y});
+                }
+                x = prevX;
+                y = prevY;
+            }
+            Collections.reverse(ops);
+            return ops;
+        }
+
+        private static void appendHunks(
+                StringBuilder sb, List<int[]> ops, List<String> a, List<String> b) {
+            List<Integer> changes = new ArrayList<>();
+            for (int i = 0; i < ops.size(); i++) {
+                if (ops.get(i)[0] != 0) {
+                    changes.add(i);
+                }
+            }
+            int g = 0;
+            while (g < changes.size()) {
+                int first = changes.get(g);
+                int last = first;
+                int h = g + 1;
+                while (h < changes.size() && changes.get(h) - last <= 2 * CONTEXT + 1) {
+                    last = changes.get(h);
+                    h++;
+                }
+                appendHunk(
+                        sb,
+                        ops.subList(
+                                Math.max(0, first - CONTEXT),
+                                Math.min(ops.size(), last + CONTEXT + 1)),
+                        a,
+                        b);
+                g = h;
+            }
+        }
+
+        private static void appendHunk(
+                StringBuilder sb, List<int[]> hunk, List<String> a, List<String> b) {
+            int aStart = -1;
+            int bStart = -1;
+            int aCount = 0;
+            int bCount = 0;
+            StringBuilder body = new StringBuilder();
+            for (int[] op : hunk) {
+                if (aStart < 0) {
+                    aStart = op[1];
+                    bStart = op[2];
+                }
+                String line;
+                if (op[0] == 0) {
+                    line = " " + a.get(op[1]);
+                    aCount++;
+                    bCount++;
+                } else if (op[0] < 0) {
+                    line = "-" + a.get(op[1]);
+                    aCount++;
+                } else {
+                    line = "+" + b.get(op[2]);
+                    bCount++;
+                }
+                body.append(line.endsWith("\n") ? line : line + "\n\\ No newline at end of file\n");
+            }
+            sb.append("@@ -")
+                    .append(aCount == 0 ? aStart : aStart + 1)
+                    .append(',')
+                    .append(aCount)
+                    .append(" +")
+                    .append(bCount == 0 ? bStart : bStart + 1)
+                    .append(',')
+                    .append(bCount)
+                    .append(" @@\n")
+                    .append(body);
+        }
+    }
+
+    /** Minimal JSON writer for the machine-readable report (no external library). */
+    static final class Json {
+        private Json() {}
+
+        /**
+         * Serialises maps, lists, strings, numbers, booleans and null with two-space indentation.
+         */
+        static String write(Object value) {
+            StringBuilder sb = new StringBuilder();
+            writeValue(sb, value, "");
+            return sb.append('\n').toString();
+        }
+
+        private static void writeValue(StringBuilder sb, Object value, String indent) {
+            if (value == null) {
+                sb.append("null");
+            } else if (value instanceof String s) {
+                sb.append(quote(s));
+            } else if (value instanceof Number || value instanceof Boolean) {
+                sb.append(value);
+            } else if (value instanceof Map<?, ?> map) {
+                writeObject(sb, map, indent);
+            } else if (value instanceof List<?> list) {
+                writeArray(sb, list, indent);
+            } else if (value instanceof Optional<?> opt) {
+                writeValue(sb, opt.orElse(null), indent);
+            } else {
+                sb.append(quote(value.toString()));
+            }
+        }
+
+        private static void writeObject(StringBuilder sb, Map<?, ?> map, String indent) {
+            if (map.isEmpty()) {
+                sb.append("{}");
+                return;
+            }
+            sb.append("{\n");
+            int i = 0;
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                sb.append(indent)
+                        .append("  ")
+                        .append(quote(String.valueOf(e.getKey())))
+                        .append(": ");
+                writeValue(sb, e.getValue(), indent + "  ");
+                i++;
+                sb.append(i < map.size() ? ",\n" : "\n");
+            }
+            sb.append(indent).append('}');
+        }
+
+        private static void writeArray(StringBuilder sb, List<?> list, String indent) {
+            if (list.isEmpty()) {
+                sb.append("[]");
+                return;
+            }
+            sb.append("[\n");
+            for (int i = 0; i < list.size(); i++) {
+                sb.append(indent).append("  ");
+                writeValue(sb, list.get(i), indent + "  ");
+                sb.append(i + 1 < list.size() ? ",\n" : "\n");
+            }
+            sb.append(indent).append(']');
+        }
+
+        /** Quotes and escapes a string as a JSON string literal. */
+        static String quote(String s) {
+            StringBuilder sb = new StringBuilder("\"");
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                switch (c) {
+                    case '"' -> sb.append("\\\"");
+                    case '\\' -> sb.append("\\\\");
+                    case '\n' -> sb.append("\\n");
+                    case '\r' -> sb.append("\\r");
+                    case '\t' -> sb.append("\\t");
+                    default -> {
+                        if (c < 0x20) {
+                            sb.append(String.format("\\u%04x", (int) c));
+                        } else {
+                            sb.append(c);
+                        }
+                    }
+                }
+            }
+            return sb.append('"').toString();
+        }
+    }
+
+    // =============================================================================================
+    // 9. I/O EDGE - everything that touches the file system or runs processes lives here
+    // =============================================================================================
+
+    /** Loads a project directory into a {@link ProjectState}. Reads only; never writes. */
+    static final class ProjectLoader {
+        private static final Set<String> SKIPPED_DIRECTORIES =
+                Set.of(".git", ".hg", ".svn", "target", "node_modules", ".idea", ".vscode");
+
+        private ProjectLoader() {}
+
+        /**
+         * Lists every file of the project (skipping VCS, build output and IDE directories) and
+         * loads the text of the files rules may inspect or change.
+         */
+        static ProjectState load(Path root, Optional<Path> localRepository, boolean addWrapper) {
+            Set<String> paths = new TreeSet<>();
+            Map<String, FileContent> files = new TreeMap<>();
+            try {
+                Files.walkFileTree(
+                        root,
+                        new SimpleFileVisitor<>() {
+                            @Override
+                            public FileVisitResult preVisitDirectory(
+                                    Path dir, BasicFileAttributes attrs) {
+                                if (!dir.equals(root)
+                                        && SKIPPED_DIRECTORIES.contains(
+                                                dir.getFileName().toString())) {
+                                    return FileVisitResult.SKIP_SUBTREE;
+                                }
+                                String rel = relative(root, dir);
+                                if (".mvn".equals(rel)) {
+                                    paths.add(".mvn/");
+                                }
+                                return FileVisitResult.CONTINUE;
+                            }
+
+                            @Override
+                            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                                if (attrs.isRegularFile()) {
+                                    paths.add(relative(root, file));
+                                }
+                                return FileVisitResult.CONTINUE;
+                            }
+                        });
+                for (String path : paths) {
+                    if (!path.endsWith("/") && shouldPreload(path)) {
+                        readText(root, path).ifPresent(content -> files.put(path, content));
+                    }
+                }
+            } catch (IOException e) {
+                throw new MigrationException(
+                        "Cannot read project " + root + ": " + e.getMessage(), e);
+            }
+            ExternalPoms external =
+                    localRepository
+                            .map(repo ->
+                                    (ExternalPoms)
+                                            new LocalRepositoryPoms(
+                                                    effectiveRepository(root, repo)))
+                            .orElse(ExternalPoms.none());
+            return new ProjectState(
+                    root, files, paths, path -> readLenient(root, path), external, addWrapper);
+        }
+
+        private static String relative(Path root, Path path) {
+            return root.relativize(path).toString().replace('\\', '/');
+        }
+
+        private static boolean shouldPreload(String path) {
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            boolean ci =
+                    path.startsWith(".github/workflows/")
+                            || name.startsWith("Dockerfile")
+                            || Set.of(
+                                            "Jenkinsfile",
+                                            ".gitlab-ci.yml",
+                                            ".travis.yml",
+                                            "azure-pipelines.yml",
+                                            ".sdkmanrc",
+                                            ".java-version",
+                                            ".tool-versions",
+                                            "bitbucket-pipelines.yml")
+                                    .contains(name)
+                            || ".circleci/config.yml".equals(path);
+            boolean mavenConfig = path.startsWith(".mvn/") && !path.endsWith(".jar");
+            return "pom.xml".equals(name)
+                    || mavenConfig
+                    || "mvnw".equals(path)
+                    || "mvnw.cmd".equals(path)
+                    || ci;
+        }
+
+        private static Optional<FileContent> readText(Path root, String path) throws IOException {
+            Path file = root.resolve(path);
+            byte[] bytes = Files.readAllBytes(file);
+            boolean xml = path.endsWith(".xml");
+            Optional<FileContent> content = TextCodec.decode(bytes, xml, isExecutable(file));
+            if (content.isEmpty() && path.endsWith("pom.xml")) {
+                throw new MigrationException(
+                        path + ": cannot decode the file with its declared encoding");
+            }
+            return content;
+        }
+
+        private static boolean isExecutable(Path file) {
+            PosixFileAttributeView view =
+                    Files.getFileAttributeView(
+                            file, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+            return view != null && Files.isExecutable(file);
+        }
+
+        private static Optional<String> readLenient(Path root, String path) {
+            try {
+                Path file = root.resolve(path).normalize();
+                if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+                    return Optional.empty();
+                }
+                return Optional.of(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                return Optional.empty();
+            }
+        }
+
+        /**
+         * Uses -Dmaven.repo.local from .mvn/maven.config when present, else the given directory.
+         */
+        private static Path effectiveRepository(Path root, Path defaultRepository) {
+            Path config = root.resolve(MavenConfig.PATH);
+            if (Files.isRegularFile(config)) {
+                try {
+                    for (String token :
+                            MavenConfig.arguments(
+                                    Files.readString(config, StandardCharsets.UTF_8))) {
+                        if (token.startsWith("-Dmaven.repo.local=")) {
+                            return root.resolve(token.substring("-Dmaven.repo.local=".length()))
+                                    .normalize();
+                        }
+                    }
+                } catch (IOException e) {
+                    return defaultRepository;
+                }
+            }
+            return defaultRepository;
+        }
+    }
+
+    /** Reads POMs from a local Maven repository (read-only; results are cached). */
+    static final class LocalRepositoryPoms implements ExternalPoms {
+        private final Path repository;
+        private final Map<Path, Optional<String>> cache = new HashMap<>();
+
+        LocalRepositoryPoms(Path repository) {
+            this.repository = repository;
+        }
+
+        @Override
+        public Optional<String> read(String groupId, String artifactId, String version) {
+            if (version.contains("${") || groupId.contains("${") || artifactId.contains("${")) {
+                return Optional.empty();
+            }
+            Path pom =
+                    repository
+                            .resolve(groupId.replace('.', '/'))
+                            .resolve(artifactId)
+                            .resolve(version)
+                            .resolve(artifactId + "-" + version + ".pom");
+            return cache.computeIfAbsent(pom, LocalRepositoryPoms::readPom);
+        }
+
+        private static Optional<String> readPom(Path pom) {
+            try {
+                return Files.isRegularFile(pom)
+                        ? TextCodec.decode(
+                                        Files.readAllBytes(pom),
+                                        /* xml= */ true,
+                                        /* executable= */ false)
+                                .map(FileContent::text)
+                        : Optional.empty();
+            } catch (IOException e) {
+                return Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * Writes the final state transactionally: all new contents go to temporary files first; only
+     * when every temporary file is written are the targets replaced by atomic renames. If any
+     * rename fails, the files already replaced are restored, so a failure never leaves a
+     * half-migrated project.
+     */
+    static final class ProjectWriter {
+        private ProjectWriter() {}
+
+        private record Pending(Path target, Optional<Path> temp, Optional<Path> backup) {}
+
+        /** Writes every changed file of {@code finalState} under {@code root}. */
+        static void write(Path root, ProjectState initial, ProjectState finalState) {
+            List<String> changed = new ArrayList<>();
+            Set<String> all = new TreeSet<>(initial.paths());
+            all.addAll(finalState.paths());
+            for (String path : all) {
+                if (!Objects.equals(initial.file(path), finalState.file(path))
+                        || initial.exists(path) != finalState.exists(path)) {
+                    changed.add(path);
+                }
+            }
+            Path realRoot = realPath(root);
+            List<Pending> staged = stage(realRoot, changed, finalState);
+            commit(staged);
+        }
+
+        private static List<Pending> stage(
+                Path root, List<String> changed, ProjectState finalState) {
+            List<Pending> staged = new ArrayList<>();
+            try {
+                for (String path : changed) {
+                    Path target = root.resolve(path).normalize();
+                    checkInside(root, target);
+                    Optional<FileContent> content = finalState.file(path);
+                    if (content.isEmpty()) {
+                        staged.add(new Pending(target, Optional.empty(), Optional.empty()));
+                        continue;
+                    }
+                    Files.createDirectories(target.getParent());
+                    checkInside(root, realPath(target.getParent()).resolve(target.getFileName()));
+                    Path temp =
+                            Files.createTempFile(
+                                    target.getParent(), "." + target.getFileName(), ".migrate-tmp");
+                    staged.add(new Pending(target, Optional.of(temp), Optional.empty()));
+                    Files.write(temp, content.get().encode(path));
+                    copyPermissions(target, temp, content.get().executable());
+                }
+                return staged;
+            } catch (IOException | MigrationException e) {
+                staged.forEach(p -> p.temp().ifPresent(ProjectWriter::deleteQuietly));
+                throw new MigrationException(
+                        "Writing failed before any project file was changed: " + e.getMessage(), e);
+            }
+        }
+
+        private static void commit(List<Pending> staged) {
+            List<Pending> done = new ArrayList<>();
+            try {
+                for (Pending p : staged) {
+                    Optional<Path> backup = Optional.empty();
+                    if (Files.exists(p.target(), LinkOption.NOFOLLOW_LINKS)) {
+                        Path b =
+                                p.target()
+                                        .resolveSibling(
+                                                "."
+                                                        + p.target().getFileName()
+                                                        + ".migrate-bak-"
+                                                        + System.nanoTime());
+                        move(p.target(), b);
+                        backup = Optional.of(b);
+                    }
+                    Pending moved = new Pending(p.target(), p.temp(), backup);
+                    done.add(moved);
+                    if (p.temp().isPresent()) {
+                        move(p.temp().get(), p.target());
+                    }
+                }
+            } catch (IOException e) {
+                rollback(done);
+                staged.forEach(p -> p.temp().ifPresent(ProjectWriter::deleteQuietly));
+                throw new MigrationException(
+                        "Writing failed; all files were restored to their original state: "
+                                + e.getMessage(),
+                        e);
+            }
+            done.forEach(p -> p.backup().ifPresent(ProjectWriter::deleteQuietly));
+        }
+
+        private static void rollback(List<Pending> done) {
+            for (int i = done.size() - 1; i >= 0; i--) {
+                Pending p = done.get(i);
+                try {
+                    if (p.temp().isPresent()) {
+                        Files.deleteIfExists(p.target());
+                    }
+                    if (p.backup().isPresent()) {
+                        move(p.backup().get(), p.target());
+                    }
+                } catch (IOException ignored) {
+                    // best effort: the backup file stays next to the target and is named in the
+                    // error
+                }
+            }
+        }
+
+        private static void move(Path from, Path to) throws IOException {
+            try {
+                Files.move(
+                        from,
+                        to,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+
+        private static void copyPermissions(Path original, Path temp, boolean executable)
+                throws IOException {
+            PosixFileAttributeView tempView =
+                    Files.getFileAttributeView(temp, PosixFileAttributeView.class);
+            if (tempView == null) {
+                return;
+            }
+            Set<PosixFilePermission> perms;
+            if (Files.exists(original)) {
+                perms = Files.getPosixFilePermissions(original);
+            } else {
+                perms =
+                        EnumSet.of(
+                                PosixFilePermission.OWNER_READ,
+                                PosixFilePermission.OWNER_WRITE,
+                                PosixFilePermission.GROUP_READ,
+                                PosixFilePermission.OTHERS_READ);
+            }
+            if (executable) {
+                perms = EnumSet.copyOf(perms);
+                perms.addAll(
+                        EnumSet.of(
+                                PosixFilePermission.OWNER_EXECUTE,
+                                PosixFilePermission.GROUP_EXECUTE,
+                                PosixFilePermission.OTHERS_EXECUTE));
+            }
+            tempView.setPermissions(perms);
+        }
+
+        private static void checkInside(Path root, Path target) {
+            if (!target.normalize().startsWith(root)) {
+                throw new MigrationException(
+                        "Refusing to write outside the project directory: " + target);
+            }
+        }
+
+        private static Path realPath(Path path) {
+            try {
+                return path.toRealPath();
+            } catch (IOException e) {
+                throw new MigrationException("Cannot resolve " + path + ": " + e.getMessage(), e);
+            }
+        }
+
+        private static void deleteQuietly(Path path) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException ignored) {
+                // a leftover temporary file is harmless and recognisable by its .migrate-* suffix
+            }
+        }
+    }
+
+    /** Runs external commands (git, Maven) with a timeout and captures their output. */
+    static final class Processes {
+        private Processes() {}
+
+        /**
+         * Result of a process.
+         *
+         * @param exitCode exit code, or -1 if the command could not be started or timed out
+         * @param output combined stdout and stderr
+         */
+        record Result(int exitCode, String output) {}
+
+        /** Runs a command in a directory; never throws. */
+        static Result run(List<String> command, Path directory, long timeoutMinutes) {
+            List<String> full = new ArrayList<>(command);
+            if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
+                    && !command.get(0).toLowerCase(Locale.ROOT).endsWith(".exe")) {
+                full.add(0, "/c");
+                full.add(0, "cmd.exe");
+            }
+            try {
+                Process process =
+                        new ProcessBuilder(full)
+                                .directory(directory.toFile())
+                                .redirectErrorStream(true)
+                                .start();
+                process.getOutputStream().close();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                Thread reader = new Thread(() -> copy(process.getInputStream(), out));
+                reader.start();
+                if (!process.waitFor(timeoutMinutes, TimeUnit.MINUTES)) {
+                    process.destroyForcibly();
+                    return new Result(-1, "timed out after " + timeoutMinutes + " minutes");
+                }
+                reader.join();
+                return new Result(process.exitValue(), out.toString(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                return new Result(-1, e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new Result(-1, "interrupted");
+            }
+        }
+
+        private static void copy(InputStream in, ByteArrayOutputStream out) {
+            try {
+                in.transferTo(out);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+    }
+
+    /** Refuses to migrate a Git working tree with uncommitted changes. */
+    static final class GitCheck {
+        private GitCheck() {}
+
+        /**
+         * Returns a description of the problem, or empty when the tree is clean or not under Git.
+         */
+        static Optional<String> uncommittedChanges(Path root) {
+            if (!insideGitWorkTree(root)) {
+                return Optional.empty();
+            }
+            Processes.Result result =
+                    Processes.run(List.of("git", "status", "--porcelain", "--", "."), root, 2);
+            if (result.exitCode() != 0) {
+                return Optional.of(
+                        "The project is in a Git working tree, but 'git status' failed ("
+                                + result.output().strip()
+                                + "), so uncommitted changes cannot be ruled out.");
+            }
+            long count = result.output().lines().filter(l -> !l.isBlank()).count();
+            return count == 0
+                    ? Optional.empty()
+                    : Optional.of(
+                            "The Git working tree has uncommitted changes (" + count + " paths).");
+        }
+
+        private static boolean insideGitWorkTree(Path root) {
+            for (Path p = root; p != null; p = p.getParent()) {
+                if (Files.exists(p.resolve(".git"))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * --verify: runs Maven 3 before and Maven 4 after the migration (validate and
+     * help:effective-pom) and compares the effective POMs semantically.
+     */
+    static final class Verifier {
+        /** The help plugin version used for both runs, so both print comparable output. */
+        static final String EFFECTIVE_POM_GOAL =
+                "org.apache.maven.plugins:maven-help-plugin:3.5.2:effective-pom";
+
+        private Verifier() {}
+
+        /**
+         * Output of one Maven installation.
+         *
+         * @param command the command used
+         * @param validateOk whether 'validate' succeeded
+         * @param validateTail the last lines of the validate output (for the report)
+         * @param effectivePoms per project id ("groupId:artifactId"): flattened key/value pairs
+         */
+        record Snapshot(
+                String command,
+                boolean validateOk,
+                String validateTail,
+                Map<String, Map<String, String>> effectivePoms) {}
+
+        /**
+         * One difference between the effective POMs.
+         *
+         * @param project project id
+         * @param key flattened key such as plugin:g:a or property:name
+         * @param before value before (empty when absent)
+         * @param after value after (empty when absent)
+         * @param explanation why it is expected, or empty when unexpected
+         */
+        record Difference(
+                String project, String key, String before, String after, String explanation) {}
+
+        /**
+         * Result of the verification.
+         *
+         * @param status "compared" or "skipped"
+         * @param message human-readable summary
+         * @param maven4ValidateOk whether Maven 4 validated the migrated project (empty if not run)
+         * @param expected differences explained by applied rules or by Maven 4 itself
+         * @param unexpected differences nobody explains (warnings)
+         */
+        record Outcome(
+                String status,
+                String message,
+                Optional<Boolean> maven4ValidateOk,
+                List<Difference> expected,
+                List<Difference> unexpected) {
+
+            /** Creates an outcome without a comparison (skipped or failed). */
+            static Outcome without(String status, String message, Optional<Boolean> validated) {
+                return new Outcome(status, message, validated, List.of(), List.of());
+            }
+        }
+
+        /** Returns the migrated project's wrapper script for this OS, if present. */
+        private static Optional<String> wrapperCommand(Path root) {
+            boolean windows =
+                    System.getProperty("os.name", "")
+                            .toLowerCase(Locale.ROOT)
+                            .startsWith("windows");
+            Path wrapper = root.resolve(windows ? "mvnw.cmd" : "mvnw");
+            return Files.exists(wrapper) ? Optional.of(wrapper.toString()) : Optional.empty();
+        }
+
+        /**
+         * Runs Maven 3 on the unmigrated project; empty (with a message) when Maven 3 is missing.
+         */
+        static Optional<Snapshot> before(Path root, Options options, Console console) {
+            String command = options.maven3Command().orElse("mvn");
+            Optional<Snapshot> snapshot = snapshot(root, command, console, "Maven 3");
+            if (snapshot.isEmpty()) {
+                console.note(
+                        "--verify: Maven 3 command '"
+                                + command
+                                + "' is not available; the before/after comparison will be skipped"
+                                + " (use --maven3-cmd).");
+            }
+            return snapshot;
+        }
+
+        /** Runs Maven 4 on the migrated project and compares with the Maven 3 snapshot. */
+        static Outcome after(
+                Path root,
+                Options options,
+                Optional<Snapshot> before,
+                MigrationResult result,
+                Console console) {
+            Optional<String> command = options.maven4Command().or(() -> wrapperCommand(root));
+            if (command.isEmpty()) {
+                return Outcome.without(
+                        "skipped",
+                        "no Maven 4 command: no wrapper and no --maven4-cmd",
+                        Optional.empty());
+            }
+            Optional<Snapshot> after = snapshot(root, command.get(), console, "Maven 4");
+            if (after.isEmpty()) {
+                return Outcome.without(
+                        "skipped",
+                        "Maven 4 command '" + command.get() + "' could not be run",
+                        Optional.empty());
+            }
+            if (!after.get().validateOk()) {
+                String message = "Maven 4 'validate' failed on the migrated project:\n";
+                return Outcome.without(
+                        "failed", message + after.get().validateTail(), Optional.of(false));
+            }
+            if (before.isEmpty()) {
+                return Outcome.without(
+                        "skipped",
+                        "Maven 4 validated the migrated project; no Maven 3 snapshot to compare",
+                        Optional.of(true));
+            }
+            List<Difference> differences =
+                    compare(before.get().effectivePoms(), after.get().effectivePoms(), result);
+            List<Difference> expected =
+                    differences.stream().filter(d -> !d.explanation().isEmpty()).toList();
+            List<Difference> unexpected =
+                    differences.stream().filter(d -> d.explanation().isEmpty()).toList();
+            return new Outcome(
+                    "compared",
+                    "Maven 4 validated the migrated project; "
+                            + expected.size()
+                            + " expected and "
+                            + unexpected.size()
+                            + " unexpected effective-POM differences",
+                    Optional.of(true),
+                    expected,
+                    unexpected);
+        }
+
+        private static Optional<Snapshot> snapshot(
+                Path root, String command, Console console, String label) {
+            List<String> base = new ArrayList<>(CommandLine.split(command));
+            Processes.Result version = Processes.run(concat(base, List.of("-v")), root, 5);
+            if (version.exitCode() != 0) {
+                console.note(
+                        "--verify: '"
+                                + command
+                                + " -v' failed in "
+                                + root
+                                + ":\n"
+                                + tail(version.output(), 15));
+                return Optional.empty();
+            }
+            console.note("--verify: running " + label + " (" + command + ")");
+            Processes.Result validate =
+                    Processes.run(
+                            concat(base, List.of("-B", "-Dstyle.color=never", "validate")),
+                            root,
+                            30);
+            Processes.Result effective =
+                    Processes.run(
+                            concat(base, List.of("-B", "-Dstyle.color=never", EFFECTIVE_POM_GOAL)),
+                            root,
+                            30);
+            Map<String, Map<String, String>> poms =
+                    effective.exitCode() == 0
+                            ? EffectivePom.parse(EffectivePom.extract(effective.output()))
+                            : Map.of();
+            if (effective.exitCode() != 0) {
+                console.note(
+                        "--verify: "
+                                + label
+                                + " help:effective-pom failed:\n"
+                                + tail(effective.output(), 15));
+            }
+            return Optional.of(
+                    new Snapshot(
+                            command, validate.exitCode() == 0, tail(validate.output(), 25), poms));
+        }
+
+        private static String tail(String output, int lines) {
+            return output.lines()
+                    .skip(Math.max(0, output.lines().count() - lines))
+                    .collect(Collectors.joining("\n"));
+        }
+
+        private static List<String> concat(List<String> a, List<String> b) {
+            List<String> result = new ArrayList<>(a);
+            result.addAll(b);
+            return result;
+        }
+
+        /** Compares two effective-POM maps and classifies every difference. */
+        static List<Difference> compare(
+                Map<String, Map<String, String>> before,
+                Map<String, Map<String, String>> after,
+                MigrationResult result) {
+            Set<String> explained = result.verifyKeys();
+            List<Difference> differences = new ArrayList<>();
+            Set<String> projects = new TreeSet<>(before.keySet());
+            projects.addAll(after.keySet());
+            for (String project : projects) {
+                Map<String, String> b = before.getOrDefault(project, Map.of());
+                Map<String, String> a = after.getOrDefault(project, Map.of());
+                Set<String> keys = new TreeSet<>(b.keySet());
+                keys.addAll(a.keySet());
+                for (String key : keys) {
+                    String vb = b.getOrDefault(key, "");
+                    String va = a.getOrDefault(key, "");
+                    if (!vb.equals(va)) {
+                        differences.add(
+                                new Difference(
+                                        project, key, vb, va, explain(key, vb, va, explained)));
+                    }
+                }
+            }
+            return differences;
+        }
+
+        /**
+         * Explains a difference, or returns "" when nothing explains it. A difference is expected
+         * when an applied rule declared the key, or when it is one of Maven 4's own baseline
+         * changes (super POM properties and plugin management, central repository, default
+         * lifecycle plugin versions).
+         */
+        private static String explain(
+                String key, String before, String after, Set<String> explained) {
+            return byRule(key, explained)
+                    .or(() -> superPomProperty(key, before, after))
+                    .or(() -> maven3SuperPomManagement(key, before, after))
+                    .or(() -> centralRepository(key, after))
+                    .or(() -> maven4DefaultVersion(key, after))
+                    .orElse("");
+        }
+
+        private static Optional<String> byRule(String key, Set<String> explained) {
+            return explained.stream()
+                    .filter(e ->
+                            key.equals(e) || key.startsWith(e + ":") || key.startsWith(e + "|"))
+                    .findFirst()
+                    .map(e -> "changed by a migration rule (" + e + ")");
+        }
+
+        private static Optional<String> superPomProperty(String key, String before, String after) {
+            String name = key.substring(key.indexOf(':') + 1);
+            boolean matches =
+                    key.startsWith("property:")
+                            && before.isEmpty()
+                            && after.equals(SuperPom.MAVEN4_PROPERTIES.get(name));
+            return matches ? Optional.of("Maven 4 super POM default property") : Optional.empty();
+        }
+
+        private static Optional<String> maven3SuperPomManagement(
+                String key, String before, String after) {
+            String m3 = SuperPom.MAVEN3_MANAGED_PLUGINS.get(key.substring(key.indexOf(':') + 1));
+            boolean matches =
+                    key.startsWith("pluginManagement:")
+                            && after.isEmpty()
+                            && m3 != null
+                            && before.startsWith(m3 + "|");
+            return matches
+                    ? Optional.of("managed by the Maven 3 super POM, not by Maven 4's")
+                    : Optional.empty();
+        }
+
+        private static Optional<String> centralRepository(String key, String after) {
+            boolean central =
+                    "repository:central".equals(key) || "pluginRepository:central".equals(key);
+            return central && after.isEmpty()
+                    ? Optional.of("Maven 4's super POM no longer declares central (still default)")
+                    : Optional.empty();
+        }
+
+        private static Optional<String> maven4DefaultVersion(String key, String after) {
+            boolean plugin = key.startsWith("plugin:") || key.startsWith("pluginManagement:");
+            String defaultVersion =
+                    PluginCatalog.MAVEN4_DEFAULT_VERSIONS.get(key.substring(key.indexOf(':') + 1));
+            return plugin && defaultVersion != null && after.startsWith(defaultVersion + "|")
+                    ? Optional.of(
+                            "Maven "
+                                    + Target.MAVEN_VERSION
+                                    + " default version of an unpinned plugin")
+                    : Optional.empty();
+        }
+    }
+
+    /** Extracts and flattens effective POMs printed by help:effective-pom. */
+    static final class EffectivePom {
+        private EffectivePom() {}
+
+        /** Returns the XML part of the help:effective-pom output. */
+        static String extract(String output) {
+            int start = output.indexOf("<?xml");
+            if (start < 0) {
+                start = Math.max(output.indexOf("<projects"), -1);
+            }
+            if (start < 0) {
+                start = output.indexOf("<project");
+            }
+            int end =
+                    Math.max(
+                            output.lastIndexOf("</projects>") + "</projects>".length(),
+                            output.lastIndexOf("</project>") + "</project>".length());
+            return start >= 0 && end > start ? output.substring(start, end) : "";
+        }
+
+        /** Parses effective POM XML into per-project maps of comparable keys. */
+        static Map<String, Map<String, String>> parse(String xml) {
+            Map<String, Map<String, String>> result = new TreeMap<>();
+            if (xml.isBlank()) {
+                return result;
+            }
+            try {
+                DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                factory.setNamespaceAware(false);
+                DocumentBuilder builder = factory.newDocumentBuilder();
+                Element root =
+                        builder.parse(new InputSource(new StringReader(xml))).getDocumentElement();
+                List<Element> projects =
+                        "projects".equals(root.getTagName())
+                                ? children(root, "project")
+                                : List.of(root);
+                for (Element project : projects) {
+                    result.put(
+                            text(project, "groupId") + ":" + text(project, "artifactId"),
+                            flatten(project));
+                }
+            } catch (ParserConfigurationException | SAXException | IOException e) {
+                result.put("(unparseable effective POM)", Map.of("error", e.getMessage()));
+            }
+            return result;
+        }
+
+        private static Map<String, String> flatten(Element project) {
+            Map<String, String> map = new TreeMap<>();
+            for (Element p : path(project, "properties", null)) {
+                map.put("property:" + p.getTagName(), p.getTextContent().trim());
+            }
+            for (Element d : path(project, "dependencies", "dependency")) {
+                map.put("dependency:" + depKey(d), depValue(d));
+            }
+            for (Element d : path(project, "dependencyManagement/dependencies", "dependency")) {
+                map.put("managed:" + depKey(d), depValue(d));
+            }
+            for (Element p : path(project, "build/plugins", "plugin")) {
+                map.put("plugin:" + pluginKey(p), pluginValue(p));
+            }
+            for (Element p : path(project, "build/pluginManagement/plugins", "plugin")) {
+                map.put("pluginManagement:" + pluginKey(p), pluginValue(p));
+            }
+            for (Element r : path(project, "repositories", null)) {
+                map.put("repository:" + text(r, "id"), text(r, "url"));
+            }
+            for (Element r : path(project, "pluginRepositories", null)) {
+                map.put("pluginRepository:" + text(r, "id"), text(r, "url"));
+            }
+            return map;
+        }
+
+        /**
+         * Returns the children named {@code name} (all children for null) of the element at the
+         * slash-separated {@code containerPath} below {@code parent}; empty if the path is absent.
+         */
+        private static List<Element> path(Element parent, String containerPath, String name) {
+            Optional<Element> current = Optional.of(parent);
+            for (String step : containerPath.split("/", -1)) {
+                current = current.flatMap(e -> child(e, step));
+            }
+            return current.map(e -> children(e, name)).orElse(List.of());
+        }
+
+        private static String depKey(Element d) {
+            String type = text(d, "type");
+            return text(d, "groupId")
+                    + ":"
+                    + text(d, "artifactId")
+                    + ":"
+                    + (type.isEmpty() ? "jar" : type)
+                    + ":"
+                    + text(d, "classifier");
+        }
+
+        private static String depValue(Element d) {
+            String scope = text(d, "scope");
+            return text(d, "version")
+                    + "|"
+                    + (scope.isEmpty() ? "compile" : scope)
+                    + "|"
+                    + text(d, "optional");
+        }
+
+        private static String pluginKey(Element p) {
+            String group = text(p, "groupId");
+            return (group.isEmpty() ? PluginRef.DEFAULT_GROUP : group)
+                    + ":"
+                    + text(p, "artifactId");
+        }
+
+        private static String pluginValue(Element p) {
+            return text(p, "version")
+                    + "|"
+                    + child(p, "configuration").map(EffectivePom::canonical).orElse("")
+                    + "|"
+                    + child(p, "executions").map(EffectivePom::canonical).orElse("");
+        }
+
+        private static String canonical(Node node) {
+            StringBuilder sb = new StringBuilder();
+            if (node.getNodeType() == Node.ELEMENT_NODE) {
+                sb.append('<').append(node.getNodeName()).append('>');
+                for (Node c = node.getFirstChild(); c != null; c = c.getNextSibling()) {
+                    sb.append(canonical(c));
+                }
+                sb.append("</").append(node.getNodeName()).append('>');
+            } else if (node.getNodeType() == Node.TEXT_NODE
+                    || node.getNodeType() == Node.CDATA_SECTION_NODE) {
+                sb.append(node.getNodeValue().trim());
+            }
+            return sb.toString();
+        }
+
+        private static Optional<Element> child(Element parent, String name) {
+            return children(parent, name).stream().findFirst();
+        }
+
+        private static List<Element> children(Element parent, String name) {
+            List<Element> result = new ArrayList<>();
+            for (Node c = parent.getFirstChild(); c != null; c = c.getNextSibling()) {
+                if (c instanceof Element e && (name == null || name.equals(e.getTagName()))) {
+                    result.add(e);
+                }
+            }
+            return result;
+        }
+
+        private static String text(Element parent, String name) {
+            return child(parent, name).map(e -> e.getTextContent().trim()).orElse("");
+        }
+    }
+
+    // =============================================================================================
+    // 10. REPORTING - text and JSON output
+    // =============================================================================================
+
+    /**
+     * Everything the user sees about a run.
+     *
+     * @param options the options of the run
+     * @param result the migration result
+     * @param java Java requirement of the migrated project
+     * @param verification --verify outcome, if run
+     */
+    record Report(
+            Options options,
+            MigrationResult result,
+            JavaRequirement java,
+            Optional<Verifier.Outcome> verification) {
+
+        /** Creates the report of a run (before writing). */
+        static Report of(Options options, MigrationResult result) {
+            return new Report(options, result, result.finalState().java(), Optional.empty());
+        }
+
+        /** Returns a copy with the verification outcome. */
+        Report withVerification(Optional<Verifier.Outcome> outcome) {
+            return new Report(options, result, java, outcome);
+        }
+
+        /**
+         * Returns the report as JSON-ready maps and lists (stable field names, schema version 1).
+         */
+        Map<String, Object> toJson(Optional<String> diff) {
+            Map<String, Object> json = new LinkedHashMap<>();
+            json.put("schemaVersion", 1);
+            json.put("tool", "migrate.java");
+            json.put("toolVersion", Target.SCRIPT_VERSION);
+            json.put("targetMavenVersion", Target.MAVEN_VERSION);
+            json.put("project", options.projectDir().toString());
+            json.put("mode", options.dryRun() ? "dry-run" : "apply");
+            json.put("passes", result.passes());
+            json.put("changedFiles", result.changedPaths());
+            List<Object> changes = new ArrayList<>();
+            for (LoggedChange l : result.log()) {
+                Map<String, Object> c = new LinkedHashMap<>();
+                c.put("rule", l.rule().id());
+                c.put("category", l.rule().category().name());
+                c.put("file", l.change().path());
+                c.put("action", l.change().content().isPresent() ? "write" : "delete");
+                c.put("summary", l.change().summary());
+                c.put("details", l.change().details());
+                c.put("preventsError", l.change().preventedError());
+                c.put("rationale", l.rule().rationale());
+                c.put("sources", l.rule().sources());
+                changes.add(c);
+            }
+            json.put("changes", changes);
+            Map<String, Object> javaJson = new LinkedHashMap<>();
+            javaJson.put("minimumBuildJdk", java.buildJdk());
+            javaJson.put("reasons", java.reasons());
+            javaJson.put("toolchains", java.toolchains());
+            json.put("java", javaJson);
+            List<Object> findings = new ArrayList<>();
+            for (Finding f : result.findings()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("rule", f.ruleId());
+                m.put("severity", f.severity().name());
+                m.put("file", f.path());
+                m.put("message", f.message());
+                findings.add(m);
+            }
+            json.put("findings", findings);
+            verification.ifPresent(v -> json.put("verify", verifyJson(v)));
+            diff.ifPresent(d -> json.put("diff", d));
+            return json;
+        }
+
+        private static Map<String, Object> verifyJson(Verifier.Outcome v) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("status", v.status());
+            m.put("message", v.message());
+            m.put("maven4ValidateOk", v.maven4ValidateOk());
+            m.put("expected", v.expected().stream().map(Report::differenceJson).toList());
+            m.put("unexpected", v.unexpected().stream().map(Report::differenceJson).toList());
+            return m;
+        }
+
+        private static Map<String, Object> differenceJson(Verifier.Difference d) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("project", d.project());
+            m.put("key", d.key());
+            m.put("before", d.before());
+            m.put("after", d.after());
+            m.put("explanation", d.explanation());
+            return m;
+        }
+    }
+
+    /** Writes progress notes and the final report in the selected format. */
+    static final class Console {
+        private final OutputFormat format;
+        private final PrintStream out;
+        private final PrintStream err;
+
+        /**
+         * Creates a console.
+         *
+         * @param format text output goes to {@code out}; in JSON mode only the JSON document goes
+         *     to {@code out} and progress notes go to {@code err}
+         * @param out standard output
+         * @param err standard error
+         */
+        Console(OutputFormat format, PrintStream out, PrintStream err) {
+            this.format = format;
+            this.out = out;
+            this.err = err;
+        }
+
+        /** Prints the start banner, which always names the target Maven version. */
+        void banner(Options options) {
+            String line =
+                    "migrate.java "
+                            + Target.SCRIPT_VERSION
+                            + " - target Maven version: "
+                            + Target.MAVEN_VERSION
+                            + (options.dryRun() ? " (dry run)" : "");
+            (format == OutputFormat.TEXT ? out : err).println(line);
+        }
+
+        /** Prints a progress note (stderr in JSON mode, so stdout stays valid JSON). */
+        void note(String message) {
+            (format == OutputFormat.TEXT ? out : err).println(message);
+        }
+
+        /** Prints the report and, for dry runs, the diff. */
+        void printReport(Report report, Optional<String> diff) {
+            if (format == OutputFormat.JSON) {
+                out.print(Json.write(report.toJson(diff)));
+            } else {
+                out.print(TextReport.render(report, diff));
+            }
+        }
+    }
+
+    /** Human-readable rendering of a {@link Report}. */
+    static final class TextReport {
+        private TextReport() {}
+
+        /** Renders the report as plain text: changes, Java requirement, findings, verification. */
+        static String render(Report report, Optional<String> diff) {
+            StringBuilder sb = new StringBuilder();
+            MigrationResult result = report.result();
+            sb.append("Project: ").append(report.options().projectDir()).append('\n');
+            sb.append("Target Maven version: ").append(Target.MAVEN_VERSION).append("\n\n");
+            appendChanges(sb, result);
+            appendJava(sb, report.java());
+            appendFindings(sb, result.findings());
+            report.verification().ifPresent(v -> appendVerification(sb, v));
+            String outcome =
+                    report.options().dryRun()
+                            ? "Dry run: nothing was written."
+                            : "Wrote " + result.changedPaths().size() + " files.";
+            sb.append('\n').append(outcome).append('\n');
+            diff.filter(d -> !d.isEmpty()).ifPresent(d -> sb.append('\n').append(d));
+            return sb.toString();
+        }
+
+        private static void appendChanges(StringBuilder sb, MigrationResult result) {
+            sb.append("Changes (").append(result.log().size()).append(" in ");
+            sb.append(result.changedPaths().size()).append(" files):\n");
+            for (LoggedChange l : result.log()) {
+                sb.append("  [").append(l.rule().id()).append("] ").append(l.change().path());
+                sb.append(": ").append(l.change().summary());
+                sb.append(" (").append(l.rule().category().label()).append(")\n");
+                l.change().details().forEach(d -> sb.append("      - ").append(d).append('\n'));
+                l.change()
+                        .preventedError()
+                        .ifPresent(e -> sb.append("      prevents: ").append(e).append('\n'));
+            }
+            if (result.log().isEmpty()) {
+                sb.append("  none - the project is already migrated\n");
+            }
+        }
+
+        private static void appendJava(StringBuilder sb, JavaRequirement java) {
+            sb.append("\nMinimum JDK to run the build: ").append(java.buildJdk()).append('\n');
+            java.reasons().forEach(r -> sb.append("  - ").append(r).append('\n'));
+            if (java.toolchains()) {
+                sb.append("  - maven-toolchains-plugin selects the compiler JDK;");
+                sb.append(" compile targets were not checked\n");
+            }
+        }
+
+        private static void appendFindings(StringBuilder sb, List<Finding> findings) {
+            long warnings = findings.stream().filter(f -> f.severity() == Severity.WARNING).count();
+            sb.append("\nDetected problems that need manual action (").append(warnings);
+            sb.append("):\n");
+            for (Finding f : findings) {
+                sb.append("  ").append(f.severity()).append(" [").append(f.ruleId()).append("] ");
+                sb.append(f.path().isEmpty() ? "" : f.path() + ": ")
+                        .append(f.message())
+                        .append('\n');
+            }
+            if (findings.isEmpty()) {
+                sb.append("  none\n");
+            }
+        }
+
+        private static void appendVerification(StringBuilder sb, Verifier.Outcome v) {
+            sb.append('\n')
+                    .append("Verification (")
+                    .append(v.status())
+                    .append("): ")
+                    .append(v.message())
+                    .append('\n');
+            for (Verifier.Difference d : v.expected()) {
+                sb.append("  expected   ")
+                        .append(d.project())
+                        .append(' ')
+                        .append(d.key())
+                        .append(": '")
+                        .append(d.before())
+                        .append("' -> '")
+                        .append(d.after())
+                        .append("' (")
+                        .append(d.explanation())
+                        .append(")\n");
+            }
+            for (Verifier.Difference d : v.unexpected()) {
+                sb.append("  WARNING    ")
+                        .append(d.project())
+                        .append(' ')
+                        .append(d.key())
+                        .append(": '")
+                        .append(d.before())
+                        .append("' -> '")
+                        .append(d.after())
+                        .append("'\n");
+            }
+        }
+    }
+
+    // =============================================================================================
+    // CHECKSTYLE.OFF: EmbeddedResource - verbatim third-party scripts, not code
+    // 11. EMBEDDED RESOURCES - Maven Wrapper 3.3.4 only-script launchers (Apache License 2.0),
+    // copied byte for byte from maven-wrapper-distribution:3.3.4:only-script.zip.
+    // MVNW_CMD is stored with LF line breaks and written with CRLF, as distributed.
+    // =============================================================================================
+
+    /** The embedded wrapper scripts and their SHA-256 checksums (verified before use). */
+    static final class WrapperScripts {
+        static final String MVNW =
+"""
+#!/bin/sh
+# ----------------------------------------------------------------------------
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+# ----------------------------------------------------------------------------
+
+# ----------------------------------------------------------------------------
+# Apache Maven Wrapper startup batch script, version 3.3.4
+#
+# Optional ENV vars
+# -----------------
+#   JAVA_HOME - location of a JDK home dir, required when download maven via java source
+#   MVNW_REPOURL - repo url base for downloading maven distribution
+#   MVNW_USERNAME/MVNW_PASSWORD - user and password for downloading maven
+#   MVNW_VERBOSE - true: enable verbose log; debug: trace the mvnw script; others: silence the output
+# ----------------------------------------------------------------------------
+
+set -euf
+[ "${MVNW_VERBOSE-}" != debug ] || set -x
+
+# OS specific support.
+native_path() { printf %s\\\\n "$1"; }
+case "$(uname)" in
+CYGWIN* | MINGW*)
+  [ -z "${JAVA_HOME-}" ] || JAVA_HOME="$(cygpath --unix "$JAVA_HOME")"
+  native_path() { cygpath --path --windows "$1"; }
+  ;;
+esac
+
+# set JAVACMD and JAVACCMD
+set_java_home() {
+  # For Cygwin and MinGW, ensure paths are in Unix format before anything is touched
+  if [ -n "${JAVA_HOME-}" ]; then
+    if [ -x "$JAVA_HOME/jre/sh/java" ]; then
+      # IBM's JDK on AIX uses strange locations for the executables
+      JAVACMD="$JAVA_HOME/jre/sh/java"
+      JAVACCMD="$JAVA_HOME/jre/sh/javac"
+    else
+      JAVACMD="$JAVA_HOME/bin/java"
+      JAVACCMD="$JAVA_HOME/bin/javac"
+
+      if [ ! -x "$JAVACMD" ] || [ ! -x "$JAVACCMD" ]; then
+        echo "The JAVA_HOME environment variable is not defined correctly, so mvnw cannot run." >&2
+        echo "JAVA_HOME is set to \\"$JAVA_HOME\\", but \\"\\$JAVA_HOME/bin/java\\" or \\"\\$JAVA_HOME/bin/javac\\" does not exist." >&2
+        return 1
+      fi
+    fi
+  else
+    JAVACMD="$(
+      'set' +e
+      'unset' -f command 2>/dev/null
+      'command' -v java
+    )" || :
+    JAVACCMD="$(
+      'set' +e
+      'unset' -f command 2>/dev/null
+      'command' -v javac
+    )" || :
+
+    if [ ! -x "${JAVACMD-}" ] || [ ! -x "${JAVACCMD-}" ]; then
+      echo "The java/javac command does not exist in PATH nor is JAVA_HOME set, so mvnw cannot run." >&2
+      return 1
+    fi
+  fi
+}
+
+# hash string like Java String::hashCode
+hash_string() {
+  str="${1:-}" h=0
+  while [ -n "$str" ]; do
+    char="${str%"${str#?}"}"
+    h=$(((h * 31 + $(LC_CTYPE=C printf %d "'$char")) % 4294967296))
+    str="${str#?}"
+  done
+  printf %x\\\\n $h
+}
+
+verbose() { :; }
+[ "${MVNW_VERBOSE-}" != true ] || verbose() { printf %s\\\\n "${1-}"; }
+
+die() {
+  printf %s\\\\n "$1" >&2
+  exit 1
+}
+
+trim() {
+  # MWRAPPER-139:
+  #   Trims trailing and leading whitespace, carriage returns, tabs, and linefeeds.
+  #   Needed for removing poorly interpreted newline sequences when running in more
+  #   exotic environments such as mingw bash on Windows.
+  printf "%s" "${1}" | tr -d '[:space:]'
+}
+
+scriptDir="$(dirname "$0")"
+scriptName="$(basename "$0")"
+
+# parse distributionUrl and optional distributionSha256Sum, requires .mvn/wrapper/maven-wrapper.properties
+while IFS="=" read -r key value; do
+  case "${key-}" in
+  distributionUrl) distributionUrl=$(trim "${value-}") ;;
+  distributionSha256Sum) distributionSha256Sum=$(trim "${value-}") ;;
+  esac
+done <"$scriptDir/.mvn/wrapper/maven-wrapper.properties"
+[ -n "${distributionUrl-}" ] || die "cannot read distributionUrl property in $scriptDir/.mvn/wrapper/maven-wrapper.properties"
+
+case "${distributionUrl##*/}" in
+maven-mvnd-*bin.*)
+  MVN_CMD=mvnd.sh _MVNW_REPO_PATTERN=/maven/mvnd/
+  case "${PROCESSOR_ARCHITECTURE-}${PROCESSOR_ARCHITEW6432-}:$(uname -a)" in
+  *AMD64:CYGWIN* | *AMD64:MINGW*) distributionPlatform=windows-amd64 ;;
+  :Darwin*x86_64) distributionPlatform=darwin-amd64 ;;
+  :Darwin*arm64) distributionPlatform=darwin-aarch64 ;;
+  :Linux*x86_64*) distributionPlatform=linux-amd64 ;;
+  *)
+    echo "Cannot detect native platform for mvnd on $(uname)-$(uname -m), use pure java version" >&2
+    distributionPlatform=linux-amd64
+    ;;
+  esac
+  distributionUrl="${distributionUrl%-bin.*}-$distributionPlatform.zip"
+  ;;
+maven-mvnd-*) MVN_CMD=mvnd.sh _MVNW_REPO_PATTERN=/maven/mvnd/ ;;
+*) MVN_CMD="mvn${scriptName#mvnw}" _MVNW_REPO_PATTERN=/org/apache/maven/ ;;
+esac
+
+# apply MVNW_REPOURL and calculate MAVEN_HOME
+# maven home pattern: ~/.m2/wrapper/dists/{apache-maven-<version>,maven-mvnd-<version>-<platform>}/<hash>
+[ -z "${MVNW_REPOURL-}" ] || distributionUrl="$MVNW_REPOURL$_MVNW_REPO_PATTERN${distributionUrl#*"$_MVNW_REPO_PATTERN"}"
+distributionUrlName="${distributionUrl##*/}"
+distributionUrlNameMain="${distributionUrlName%.*}"
+distributionUrlNameMain="${distributionUrlNameMain%-bin}"
+MAVEN_USER_HOME="${MAVEN_USER_HOME:-${HOME}/.m2}"
+MAVEN_HOME="${MAVEN_USER_HOME}/wrapper/dists/${distributionUrlNameMain-}/$(hash_string "$distributionUrl")"
+
+exec_maven() {
+  unset MVNW_VERBOSE MVNW_USERNAME MVNW_PASSWORD MVNW_REPOURL || :
+  exec "$MAVEN_HOME/bin/$MVN_CMD" "$@" || die "cannot exec $MAVEN_HOME/bin/$MVN_CMD"
+}
+
+if [ -d "$MAVEN_HOME" ]; then
+  verbose "found existing MAVEN_HOME at $MAVEN_HOME"
+  exec_maven "$@"
+fi
+
+case "${distributionUrl-}" in
+*?-bin.zip | *?maven-mvnd-?*-?*.zip) ;;
+*) die "distributionUrl is not valid, must match *-bin.zip or maven-mvnd-*.zip, but found '${distributionUrl-}'" ;;
+esac
+
+# prepare tmp dir
+if TMP_DOWNLOAD_DIR="$(mktemp -d)" && [ -d "$TMP_DOWNLOAD_DIR" ]; then
+  clean() { rm -rf -- "$TMP_DOWNLOAD_DIR"; }
+  trap clean HUP INT TERM EXIT
+else
+  die "cannot create temp dir"
+fi
+
+mkdir -p -- "${MAVEN_HOME%/*}"
+
+# Download and Install Apache Maven
+verbose "Couldn't find MAVEN_HOME, downloading and installing it ..."
+verbose "Downloading from: $distributionUrl"
+verbose "Downloading to: $TMP_DOWNLOAD_DIR/$distributionUrlName"
+
+# select .zip or .tar.gz
+if ! command -v unzip >/dev/null; then
+  distributionUrl="${distributionUrl%.zip}.tar.gz"
+  distributionUrlName="${distributionUrl##*/}"
+fi
+
+# verbose opt
+__MVNW_QUIET_WGET=--quiet __MVNW_QUIET_CURL=--silent __MVNW_QUIET_UNZIP=-q __MVNW_QUIET_TAR=''
+[ "${MVNW_VERBOSE-}" != true ] || __MVNW_QUIET_WGET='' __MVNW_QUIET_CURL='' __MVNW_QUIET_UNZIP='' __MVNW_QUIET_TAR=v
+
+# normalize http auth
+case "${MVNW_PASSWORD:+has-password}" in
+'') MVNW_USERNAME='' MVNW_PASSWORD='' ;;
+has-password) [ -n "${MVNW_USERNAME-}" ] || MVNW_USERNAME='' MVNW_PASSWORD='' ;;
+esac
+
+if [ -z "${MVNW_USERNAME-}" ] && command -v wget >/dev/null; then
+  verbose "Found wget ... using wget"
+  wget ${__MVNW_QUIET_WGET:+"$__MVNW_QUIET_WGET"} "$distributionUrl" -O "$TMP_DOWNLOAD_DIR/$distributionUrlName" || die "wget: Failed to fetch $distributionUrl"
+elif [ -z "${MVNW_USERNAME-}" ] && command -v curl >/dev/null; then
+  verbose "Found curl ... using curl"
+  curl ${__MVNW_QUIET_CURL:+"$__MVNW_QUIET_CURL"} -f -L -o "$TMP_DOWNLOAD_DIR/$distributionUrlName" "$distributionUrl" || die "curl: Failed to fetch $distributionUrl"
+elif set_java_home; then
+  verbose "Falling back to use Java to download"
+  javaSource="$TMP_DOWNLOAD_DIR/Downloader.java"
+  targetZip="$TMP_DOWNLOAD_DIR/$distributionUrlName"
+  cat >"$javaSource" <<-END
+	public class Downloader extends java.net.Authenticator
+	{
+	  protected java.net.PasswordAuthentication getPasswordAuthentication()
+	  {
+	    return new java.net.PasswordAuthentication( System.getenv( "MVNW_USERNAME" ), System.getenv( "MVNW_PASSWORD" ).toCharArray() );
+	  }
+	  public static void main( String[] args ) throws Exception
+	  {
+	    setDefault( new Downloader() );
+	    java.nio.file.Files.copy( java.net.URI.create( args[0] ).toURL().openStream(), java.nio.file.Paths.get( args[1] ).toAbsolutePath().normalize() );
+	  }
+	}
+	END
+  # For Cygwin/MinGW, switch paths to Windows format before running javac and java
+  verbose " - Compiling Downloader.java ..."
+  "$(native_path "$JAVACCMD")" "$(native_path "$javaSource")" || die "Failed to compile Downloader.java"
+  verbose " - Running Downloader.java ..."
+  "$(native_path "$JAVACMD")" -cp "$(native_path "$TMP_DOWNLOAD_DIR")" Downloader "$distributionUrl" "$(native_path "$targetZip")"
+fi
+
+# If specified, validate the SHA-256 sum of the Maven distribution zip file
+if [ -n "${distributionSha256Sum-}" ]; then
+  distributionSha256Result=false
+  if [ "$MVN_CMD" = mvnd.sh ]; then
+    echo "Checksum validation is not supported for maven-mvnd." >&2
+    echo "Please disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties." >&2
+    exit 1
+  elif command -v sha256sum >/dev/null; then
+    if echo "$distributionSha256Sum  $TMP_DOWNLOAD_DIR/$distributionUrlName" | sha256sum -c - >/dev/null 2>&1; then
+      distributionSha256Result=true
+    fi
+  elif command -v shasum >/dev/null; then
+    if echo "$distributionSha256Sum  $TMP_DOWNLOAD_DIR/$distributionUrlName" | shasum -a 256 -c >/dev/null 2>&1; then
+      distributionSha256Result=true
+    fi
+  else
+    echo "Checksum validation was requested but neither 'sha256sum' or 'shasum' are available." >&2
+    echo "Please install either command, or disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties." >&2
+    exit 1
+  fi
+  if [ $distributionSha256Result = false ]; then
+    echo "Error: Failed to validate Maven distribution SHA-256, your Maven distribution might be compromised." >&2
+    echo "If you updated your Maven version, you need to update the specified distributionSha256Sum property." >&2
+    exit 1
+  fi
+fi
+
+# unzip and move
+if command -v unzip >/dev/null; then
+  unzip ${__MVNW_QUIET_UNZIP:+"$__MVNW_QUIET_UNZIP"} "$TMP_DOWNLOAD_DIR/$distributionUrlName" -d "$TMP_DOWNLOAD_DIR" || die "failed to unzip"
+else
+  tar xzf${__MVNW_QUIET_TAR:+"$__MVNW_QUIET_TAR"} "$TMP_DOWNLOAD_DIR/$distributionUrlName" -C "$TMP_DOWNLOAD_DIR" || die "failed to untar"
+fi
+
+# Find the actual extracted directory name (handles snapshots where filename != directory name)
+actualDistributionDir=""
+
+# First try the expected directory name (for regular distributions)
+if [ -d "$TMP_DOWNLOAD_DIR/$distributionUrlNameMain" ]; then
+  if [ -f "$TMP_DOWNLOAD_DIR/$distributionUrlNameMain/bin/$MVN_CMD" ]; then
+    actualDistributionDir="$distributionUrlNameMain"
+  fi
+fi
+
+# If not found, search for any directory with the Maven executable (for snapshots)
+if [ -z "$actualDistributionDir" ]; then
+  # enable globbing to iterate over items
+  set +f
+  for dir in "$TMP_DOWNLOAD_DIR"/*; do
+    if [ -d "$dir" ]; then
+      if [ -f "$dir/bin/$MVN_CMD" ]; then
+        actualDistributionDir="$(basename "$dir")"
+        break
+      fi
+    fi
+  done
+  set -f
+fi
+
+if [ -z "$actualDistributionDir" ]; then
+  verbose "Contents of $TMP_DOWNLOAD_DIR:"
+  verbose "$(ls -la "$TMP_DOWNLOAD_DIR")"
+  die "Could not find Maven distribution directory in extracted archive"
+fi
+
+verbose "Found extracted Maven distribution directory: $actualDistributionDir"
+printf %s\\\\n "$distributionUrl" >"$TMP_DOWNLOAD_DIR/$actualDistributionDir/mvnw.url"
+mv -- "$TMP_DOWNLOAD_DIR/$actualDistributionDir" "$MAVEN_HOME" || [ -d "$MAVEN_HOME" ] || die "fail to move MAVEN_HOME"
+
+clean || :
+exec_maven "$@"
+""";
+
+        static final String MVNW_SHA256 =
+                "cae96cef89ebea3531221f4ae17c23cf8edf67d00eae8306d4186ae1bbed4d02";
+
+        static final String MVNW_CMD =
+"""
+<# : batch portion
+@REM ----------------------------------------------------------------------------
+@REM Licensed to the Apache Software Foundation (ASF) under one
+@REM or more contributor license agreements.  See the NOTICE file
+@REM distributed with this work for additional information
+@REM regarding copyright ownership.  The ASF licenses this file
+@REM to you under the Apache License, Version 2.0 (the
+@REM "License"); you may not use this file except in compliance
+@REM with the License.  You may obtain a copy of the License at
+@REM
+@REM    http://www.apache.org/licenses/LICENSE-2.0
+@REM
+@REM Unless required by applicable law or agreed to in writing,
+@REM software distributed under the License is distributed on an
+@REM "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+@REM KIND, either express or implied.  See the License for the
+@REM specific language governing permissions and limitations
+@REM under the License.
+@REM ----------------------------------------------------------------------------
+
+@REM ----------------------------------------------------------------------------
+@REM Apache Maven Wrapper startup batch script, version 3.3.4
+@REM
+@REM Optional ENV vars
+@REM   MVNW_REPOURL - repo url base for downloading maven distribution
+@REM   MVNW_USERNAME/MVNW_PASSWORD - user and password for downloading maven
+@REM   MVNW_VERBOSE - true: enable verbose log; others: silence the output
+@REM ----------------------------------------------------------------------------
+
+@IF "%__MVNW_ARG0_NAME__%"=="" (SET __MVNW_ARG0_NAME__=%~nx0)
+@SET __MVNW_CMD__=
+@SET __MVNW_ERROR__=
+@SET __MVNW_PSMODULEP_SAVE=%PSModulePath%
+@SET PSModulePath=
+@FOR /F "usebackq tokens=1* delims==" %%A IN (`powershell -noprofile "& {$scriptDir='%~dp0'; $script='%__MVNW_ARG0_NAME__%'; icm -ScriptBlock ([Scriptblock]::Create((Get-Content -Raw '%~f0'))) -NoNewScope}"`) DO @(
+  IF "%%A"=="MVN_CMD" (set __MVNW_CMD__=%%B) ELSE IF "%%B"=="" (echo %%A) ELSE (echo %%A=%%B)
+)
+@SET PSModulePath=%__MVNW_PSMODULEP_SAVE%
+@SET __MVNW_PSMODULEP_SAVE=
+@SET __MVNW_ARG0_NAME__=
+@SET MVNW_USERNAME=
+@SET MVNW_PASSWORD=
+@IF NOT "%__MVNW_CMD__%"=="" ("%__MVNW_CMD__%" %*)
+@echo Cannot start maven from wrapper >&2 && exit /b 1
+@GOTO :EOF
+: end batch / begin powershell #>
+
+$ErrorActionPreference = "Stop"
+if ($env:MVNW_VERBOSE -eq "true") {
+  $VerbosePreference = "Continue"
+}
+
+# calculate distributionUrl, requires .mvn/wrapper/maven-wrapper.properties
+$distributionUrl = (Get-Content -Raw "$scriptDir/.mvn/wrapper/maven-wrapper.properties" | ConvertFrom-StringData).distributionUrl
+if (!$distributionUrl) {
+  Write-Error "cannot read distributionUrl property in $scriptDir/.mvn/wrapper/maven-wrapper.properties"
+}
+
+switch -wildcard -casesensitive ( $($distributionUrl -replace '^.*/','') ) {
+  "maven-mvnd-*" {
+    $USE_MVND = $true
+    $distributionUrl = $distributionUrl -replace '-bin\\.[^.]*$',"-windows-amd64.zip"
+    $MVN_CMD = "mvnd.cmd"
+    break
+  }
+  default {
+    $USE_MVND = $false
+    $MVN_CMD = $script -replace '^mvnw','mvn'
+    break
+  }
+}
+
+# apply MVNW_REPOURL and calculate MAVEN_HOME
+# maven home pattern: ~/.m2/wrapper/dists/{apache-maven-<version>,maven-mvnd-<version>-<platform>}/<hash>
+if ($env:MVNW_REPOURL) {
+  $MVNW_REPO_PATTERN = if ($USE_MVND -eq $False) { "/org/apache/maven/" } else { "/maven/mvnd/" }
+  $distributionUrl = "$env:MVNW_REPOURL$MVNW_REPO_PATTERN$($distributionUrl -replace "^.*$MVNW_REPO_PATTERN",'')"
+}
+$distributionUrlName = $distributionUrl -replace '^.*/',''
+$distributionUrlNameMain = $distributionUrlName -replace '\\.[^.]*$','' -replace '-bin$',''
+
+$MAVEN_M2_PATH = "$HOME/.m2"
+if ($env:MAVEN_USER_HOME) {
+  $MAVEN_M2_PATH = "$env:MAVEN_USER_HOME"
+}
+
+if (-not (Test-Path -Path $MAVEN_M2_PATH)) {
+    New-Item -Path $MAVEN_M2_PATH -ItemType Directory | Out-Null
+}
+
+$MAVEN_WRAPPER_DISTS = $null
+if ((Get-Item $MAVEN_M2_PATH).Target[0] -eq $null) {
+  $MAVEN_WRAPPER_DISTS = "$MAVEN_M2_PATH/wrapper/dists"
+} else {
+  $MAVEN_WRAPPER_DISTS = (Get-Item $MAVEN_M2_PATH).Target[0] + "/wrapper/dists"
+}
+
+$MAVEN_HOME_PARENT = "$MAVEN_WRAPPER_DISTS/$distributionUrlNameMain"
+$MAVEN_HOME_NAME = ([System.Security.Cryptography.SHA256]::Create().ComputeHash([byte[]][char[]]$distributionUrl) | ForEach-Object {$_.ToString("x2")}) -join ''
+$MAVEN_HOME = "$MAVEN_HOME_PARENT/$MAVEN_HOME_NAME"
+
+if (Test-Path -Path "$MAVEN_HOME" -PathType Container) {
+  Write-Verbose "found existing MAVEN_HOME at $MAVEN_HOME"
+  Write-Output "MVN_CMD=$MAVEN_HOME/bin/$MVN_CMD"
+  exit $?
+}
+
+if (! $distributionUrlNameMain -or ($distributionUrlName -eq $distributionUrlNameMain)) {
+  Write-Error "distributionUrl is not valid, must end with *-bin.zip, but found $distributionUrl"
+}
+
+# prepare tmp dir
+$TMP_DOWNLOAD_DIR_HOLDER = New-TemporaryFile
+$TMP_DOWNLOAD_DIR = New-Item -Itemtype Directory -Path "$TMP_DOWNLOAD_DIR_HOLDER.dir"
+$TMP_DOWNLOAD_DIR_HOLDER.Delete() | Out-Null
+trap {
+  if ($TMP_DOWNLOAD_DIR.Exists) {
+    try { Remove-Item $TMP_DOWNLOAD_DIR -Recurse -Force | Out-Null }
+    catch { Write-Warning "Cannot remove $TMP_DOWNLOAD_DIR" }
+  }
+}
+
+New-Item -Itemtype Directory -Path "$MAVEN_HOME_PARENT" -Force | Out-Null
+
+# Download and Install Apache Maven
+Write-Verbose "Couldn't find MAVEN_HOME, downloading and installing it ..."
+Write-Verbose "Downloading from: $distributionUrl"
+Write-Verbose "Downloading to: $TMP_DOWNLOAD_DIR/$distributionUrlName"
+
+$webclient = New-Object System.Net.WebClient
+if ($env:MVNW_USERNAME -and $env:MVNW_PASSWORD) {
+  $webclient.Credentials = New-Object System.Net.NetworkCredential($env:MVNW_USERNAME, $env:MVNW_PASSWORD)
+}
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$webclient.DownloadFile($distributionUrl, "$TMP_DOWNLOAD_DIR/$distributionUrlName") | Out-Null
+
+# If specified, validate the SHA-256 sum of the Maven distribution zip file
+$distributionSha256Sum = (Get-Content -Raw "$scriptDir/.mvn/wrapper/maven-wrapper.properties" | ConvertFrom-StringData).distributionSha256Sum
+if ($distributionSha256Sum) {
+  if ($USE_MVND) {
+    Write-Error "Checksum validation is not supported for maven-mvnd. `nPlease disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties."
+  }
+  Import-Module $PSHOME\\Modules\\Microsoft.PowerShell.Utility -Function Get-FileHash
+  if ((Get-FileHash "$TMP_DOWNLOAD_DIR/$distributionUrlName" -Algorithm SHA256).Hash.ToLower() -ne $distributionSha256Sum) {
+    Write-Error "Error: Failed to validate Maven distribution SHA-256, your Maven distribution might be compromised. If you updated your Maven version, you need to update the specified distributionSha256Sum property."
+  }
+}
+
+# unzip and move
+Expand-Archive "$TMP_DOWNLOAD_DIR/$distributionUrlName" -DestinationPath "$TMP_DOWNLOAD_DIR" | Out-Null
+
+# Find the actual extracted directory name (handles snapshots where filename != directory name)
+$actualDistributionDir = ""
+
+# First try the expected directory name (for regular distributions)
+$expectedPath = Join-Path "$TMP_DOWNLOAD_DIR" "$distributionUrlNameMain"
+$expectedMvnPath = Join-Path "$expectedPath" "bin/$MVN_CMD"
+if ((Test-Path -Path $expectedPath -PathType Container) -and (Test-Path -Path $expectedMvnPath -PathType Leaf)) {
+  $actualDistributionDir = $distributionUrlNameMain
+}
+
+# If not found, search for any directory with the Maven executable (for snapshots)
+if (!$actualDistributionDir) {
+  Get-ChildItem -Path "$TMP_DOWNLOAD_DIR" -Directory | ForEach-Object {
+    $testPath = Join-Path $_.FullName "bin/$MVN_CMD"
+    if (Test-Path -Path $testPath -PathType Leaf) {
+      $actualDistributionDir = $_.Name
     }
   }
+}
 
-  /** Reports POMs that were read but deliberately not migrated. */
-  static final class UnmigratedPomsRule implements Rule {
-    private static final int LISTED = 5;
+if (!$actualDistributionDir) {
+  Write-Error "Could not find Maven distribution directory in extracted archive"
+}
 
-    @Override
-    public RuleInfo info() {
-      return RuleInfo.of(
-          "unmigrated-poms",
-          RuleKind.ADVISORY,
-          "Report POMs that are outside the scope of this run",
-          "Parent POMs outside the project directory must not be written, and pom.xml files below"
-              + " src/ or target/ that no build refers to are test fixtures, templates or build"
-              + " output. Both are left alone and listed so that nothing is skipped silently.",
-          "Task scope definition (README.md, Scope)");
-    }
-
-    @Override
-    public List<Finding> detect(Project project) {
-      List<Finding> findings = new ArrayList<>();
-      for (Pom pom : project.poms()) {
-        ParentLink link = project.parentOf(pom);
-        if (link.kind() == ParentKind.OUTSIDE) {
-          String message =
-              "The parent POM "
-                  + link.pom().orElseThrow().path()
-                  + " is outside the project directory. It was read"
-                  + " but not changed; migrate it with a separate run on its own project.";
-          findings.add(Finding.note(pom, pom.parentElement().orElseThrow(), message));
-        }
-      }
-      List<String> unmanaged =
-          new ArrayList<>(new TreeSet<>(project.surroundings().unmanagedPoms()));
-      if (!unmanaged.isEmpty()) {
-        String listed = String.join(", ", unmanaged.subList(0, Math.min(LISTED, unmanaged.size())));
-        String more =
-            unmanaged.size() > LISTED ? " and " + (unmanaged.size() - LISTED) + " more" : "";
-        String message =
-            unmanaged.size()
-                + " pom.xml file(s) are not part of the build (test fixtures, templates or build"
-                + " output) and were not migrated: "
-                + listed
-                + more;
-        findings.add(Finding.noteAt(unmanaged.get(0), 0, message));
-      }
-      return findings;
-    }
-
-    @Override
-    public List<Change> apply(Project project, Finding finding) {
-      return List.of();
-    }
+Write-Verbose "Found extracted Maven distribution directory: $actualDistributionDir"
+Rename-Item -Path "$TMP_DOWNLOAD_DIR/$actualDistributionDir" -NewName $MAVEN_HOME_NAME | Out-Null
+try {
+  Move-Item -Path "$TMP_DOWNLOAD_DIR/$MAVEN_HOME_NAME" -Destination $MAVEN_HOME_PARENT | Out-Null
+} catch {
+  if (! (Test-Path -Path "$MAVEN_HOME" -PathType Container)) {
+    Write-Error "fail to move MAVEN_HOME"
   }
+} finally {
+  try { Remove-Item $TMP_DOWNLOAD_DIR -Recurse -Force | Out-Null }
+  catch { Write-Warning "Cannot remove $TMP_DOWNLOAD_DIR" }
+}
 
-  // Section 8: RULE REGISTRY
+Write-Output "MVN_CMD=$MAVEN_HOME/bin/$MVN_CMD"
+""";
 
-  /**
-   * The one place that decides which rules exist and in which order they run.
-   *
-   * <p>Order matters in three places: fixes that keep a Maven 3 POM valid run before the model is
-   * upgraded; {@code model-version} runs before the rules that need model 4.1.0; and rules that
-   * read parent coordinates ({@code redundant-child-coordinates}, {@code
-   * dependency-version-inference}) run before {@code parent-inference} removes them.
-   */
-  static final class RuleRegistry {
-    private RuleRegistry() {}
+        static final String MVNW_CMD_SHA256 =
+                "46eedb8419bd14fe70d5bb2916d7b6f51806e51b39d5b76a42610384ca929c1c";
 
-    /**
-     * Returns every rule in execution order.
-     *
-     * @return all rules, including opt-in rules
-     */
-    static List<Rule> all() {
-      return List.of(
-          // Required: without these the project fails or warns under the target Maven version.
-          new DeprecatedExpressionsRule(),
-          new CombineAttributesRule(),
-          new DuplicateDependenciesRule(),
-          new DuplicatePluginsRule(),
-          new ParentRelativePathRule(),
-          new RepositoryUrlExpressionsRule(),
-          new HttpsRepositoriesRule(),
-          new PluginUpgradeRule(),
-          new CoreExtensionsRule(),
-          new ResourceFilteringRule(),
-          new AntrunNashornRule(),
-          new AutomaticModuleNameRule(),
-          new RemovedJvmOptionsRule(),
-          new MavenConfigRule(),
-          new WrapperRule(),
-          new EnforcerMavenVersionRule(),
-          new CompilerLevelRule(),
-          new EnforcerJavaVersionRule(),
-          // Modernisation: Maven 4 features, all based on model 4.1.0.
-          new ModelVersionRule(),
-          new RootAttributeRule(),
-          new SubprojectsRule(),
-          new LifecyclePhasesRule(),
-          new SourceRootsRule(),
-          new RedundantCoordinatesRule(),
-          new DependencyVersionInferenceRule(),
-          new ParentInferenceRule(),
-          new SubprojectsDiscoveryRule(),
-          new BomPackagingRule(),
-          new FlattenPluginRule(),
-          // Advisory: detected, manual fix required.
-          new StricterValidationRule(),
-          new OutOfScopePinsRule(),
-          new UnmigratedPomsRule());
-    }
+        // CHECKSTYLE.ON: EmbeddedResource
 
-    /**
-     * Returns the rules that run for the given options.
-     *
-     * @param skipped ids given with {@code --skip}
-     * @param enabled ids given with {@code --enable}
-     * @return the active rules in execution order
-     * @throws UsageException if an id does not name a rule
-     */
-    static List<Rule> active(Set<String> skipped, Set<String> enabled) {
-      Set<String> known = all().stream().map(r -> r.info().id()).collect(Collectors.toSet());
-      for (String id : Stream.concat(skipped.stream(), enabled.stream()).toList()) {
-        if (!known.contains(id)) {
-          throw new UsageException(
-              "Unknown rule id '" + id + "'; use --list-rules to see all rules.");
+        private WrapperScripts() {}
+
+        /** Returns mvnw (LF line breaks, executable), verified against its checksum. */
+        static FileContent mvnw() {
+            return verified("mvnw", MVNW, MVNW_SHA256, /* executable= */ true);
         }
-      }
-      return all().stream()
-          .filter(r -> !skipped.contains(r.info().id()))
-          .filter(r -> r.info().enabledByDefault() || enabled.contains(r.info().id()))
-          .toList();
-    }
-  }
 
-  // Section 9: Verification (--verify)
-
-  /**
-   * One difference between the effective POM before and after the migration.
-   *
-   * @param project {@code groupId:artifactId} of the project the difference is in
-   * @param category {@code dependency}, {@code managedDependency}, {@code plugin}, {@code
-   *     managedPlugin}, {@code repository}, {@code pluginRepository} or {@code property}
-   * @param key identifies the entry inside the category, for example a plugin key
-   * @param before canonical value before, empty if the entry did not exist
-   * @param after canonical value after, empty if the entry no longer exists
-   */
-  record Difference(String project, String category, String key, String before, String after) {}
-
-  /**
-   * A difference together with what explains it.
-   *
-   * @param difference the difference
-   * @param explanation the id of the rule that caused it, or a description of the Maven 4 change
-   */
-  record ExplainedDifference(Difference difference, String explanation) {}
-
-  /**
-   * Outcome of {@code --verify}.
-   *
-   * @param skipped why verification could not run, empty if it ran
-   * @param problems Maven failures, in plain text
-   * @param expected differences explained by applied rules or by Maven 4 itself
-   * @param unexpected differences nothing explains; these are warnings
-   */
-  record VerifyResult(
-      Optional<String> skipped,
-      List<String> problems,
-      List<ExplainedDifference> expected,
-      List<Difference> unexpected) {
-
-    /**
-     * Tells whether the verification found something the user has to look at.
-     *
-     * @return true if Maven failed or an unexplained difference exists
-     */
-    boolean failed() {
-      return skipped.isEmpty() && (!problems.isEmpty() || !unexpected.isEmpty());
-    }
-
-    /**
-     * Creates the outcome of a verification that could not run.
-     *
-     * @param reason why it could not run
-     * @return the outcome
-     */
-    static VerifyResult skipped(String reason) {
-      return new VerifyResult(Optional.of(reason), List.of(), List.of(), List.of());
-    }
-  }
-
-  /** Pure comparison of two effective POMs. */
-  static final class EffectivePoms {
-    private static final Pattern XML_START =
-        Pattern.compile("(?m)^\\s*(<\\?xml|<projects|<project[ >])");
-    private static final Pattern VERSION_ENTRY = Pattern.compile("version=[^,}]+");
-
-    private EffectivePoms() {}
-
-    /**
-     * Cuts the effective POM XML out of the console output of {@code help:effective-pom}.
-     *
-     * @param output complete console output of Maven
-     * @return the XML document, empty if the output contains none
-     */
-    static Optional<String> extract(String output) {
-      Matcher start = XML_START.matcher(output);
-      int end =
-          Math.max(output.lastIndexOf("</projects>") + 11, output.lastIndexOf("</project>") + 10);
-      if (!start.find() || end < 11 || end <= start.start()) {
-        return Optional.empty();
-      }
-      return Optional.of(output.substring(start.start(1), end));
-    }
-
-    /**
-     * Turns an effective POM document into comparable entries.
-     *
-     * @param xml the effective POM, with one {@code <project>} or a {@code <projects>} list
-     * @return for each project ({@code groupId:artifactId}) its entries, keyed by {@code
-     *     category|key}
-     */
-    static Map<String, Map<String, String>> entries(String xml) {
-      Element root = XmlDocument.parse(xml).root();
-      List<Element> projects =
-          root.name().equals("projects") ? root.elements("project") : List.of(root);
-      Map<String, Map<String, String>> result = new TreeMap<>();
-      for (Element project : projects) {
-        String id =
-            project.childText("groupId").orElse("")
-                + ":"
-                + project.childText("artifactId").orElse("");
-        result.put(id, projectEntries(project));
-      }
-      return result;
-    }
-
-    private static Map<String, String> projectEntries(Element project) {
-      Map<String, String> entries = new TreeMap<>();
-      add(entries, "dependency", project.find("dependencies"), EffectivePoms::dependencyKey);
-      add(
-          entries,
-          "managedDependency",
-          project.find("dependencyManagement", "dependencies"),
-          EffectivePoms::dependencyKey);
-      add(entries, "plugin", project.find("build", "plugins"), EffectivePoms::pluginKey);
-      add(
-          entries,
-          "managedPlugin",
-          project.find("build", "pluginManagement", "plugins"),
-          EffectivePoms::pluginKey);
-      add(entries, "repository", project.find("repositories"), e -> e.childText("id").orElse(""));
-      add(
-          entries,
-          "pluginRepository",
-          project.find("pluginRepositories"),
-          e -> e.childText("id").orElse(""));
-      add(entries, "property", project.find("properties"), Element::name);
-      return entries;
-    }
-
-    private static void add(
-        Map<String, String> entries,
-        String category,
-        Optional<Element> container,
-        Function<Element, String> key) {
-      for (Element element : container.map(Element::elements).orElse(List.of())) {
-        entries.put(category + "|" + key.apply(element), canonical(element));
-      }
-    }
-
-    private static String dependencyKey(Element dependency) {
-      return dependency.childText("groupId").orElse("")
-          + ":"
-          + dependency.childText("artifactId").orElse("")
-          + ":"
-          + dependency.childText("type").orElse("jar")
-          + dependency.childText("classifier").map(c -> ":" + c).orElse("");
-    }
-
-    private static String pluginKey(Element plugin) {
-      return plugin.childText("groupId").orElse(DEFAULT_PLUGIN_GROUP)
-          + ":"
-          + plugin.childText("artifactId").orElse("");
-    }
-
-    private static String canonical(Element element) {
-      if (element.elements().isEmpty()) {
-        return element.text();
-      }
-      return element.elements().stream()
-          .map(e -> e.name() + "=" + canonical(e))
-          .collect(Collectors.joining(", ", "{", "}"));
-    }
-
-    /**
-     * Compares the entries of two effective POMs.
-     *
-     * @param before entries before the migration
-     * @param after entries after the migration
-     * @return every added, removed or changed entry
-     */
-    static List<Difference> compare(
-        Map<String, Map<String, String>> before, Map<String, Map<String, String>> after) {
-      List<Difference> differences = new ArrayList<>();
-      Set<String> projects = new TreeSet<>(before.keySet());
-      projects.addAll(after.keySet());
-      for (String project : projects) {
-        Map<String, String> left = before.getOrDefault(project, Map.of());
-        Map<String, String> right = after.getOrDefault(project, Map.of());
-        Set<String> keys = new TreeSet<>(left.keySet());
-        keys.addAll(right.keySet());
-        for (String key : keys) {
-          String old = left.getOrDefault(key, "");
-          String now = right.getOrDefault(key, "");
-          if (!old.equals(now)) {
-            String[] parts = key.split("\\|", 2);
-            differences.add(new Difference(project, parts[0], parts[1], old, now));
-          }
+        /** Returns mvnw.cmd (CRLF line breaks), verified against its checksum. */
+        static FileContent mvnwCmd() {
+            return verified(
+                    "mvnw.cmd",
+                    LineEndings.convert(MVNW_CMD, "\r\n"),
+                    MVNW_CMD_SHA256,
+                    /* executable= */ false);
         }
-      }
-      return differences;
-    }
 
-    /**
-     * Tells whether a difference is caused by Maven 4 itself rather than by an edit.
-     *
-     * <p>Observed by comparing {@code help:effective-pom} of Maven 3.9.16 and 4.0.0-rc-7 on an
-     * unchanged project: Maven 4 binds newer default versions of the lifecycle plugins, its super
-     * POM no longer manages the versions of non-lifecycle plugins, Maven Central is no longer
-     * listed, and three {@code project.*} properties get explicit defaults.
-     *
-     * @param difference a difference between the effective POMs
-     * @return what in Maven 4 explains the difference, empty if nothing does
-     */
-    static Optional<String> explainedByMaven(Difference difference) {
-      boolean defaultGroup = difference.key().startsWith(DEFAULT_PLUGIN_GROUP + ":");
-      String artifactId = difference.key().substring(difference.key().indexOf(':') + 1);
-      String defaultVersion = MAVEN_DEFAULT_PLUGIN_VERSIONS.get(artifactId);
-      if (difference.category().equals("plugin") && defaultGroup && defaultVersion != null) {
-        String now = "version=" + defaultVersion;
-        Matcher was = VERSION_ENTRY.matcher(difference.before());
-        if (difference.after().contains(now) && was.find() && !was.group().equals(now)) {
-          return Optional.of("Maven 4 default lifecycle plugin version");
+        private static FileContent verified(
+                String name, String text, String expectedSha256, boolean executable) {
+            try {
+                byte[] digest =
+                        MessageDigest.getInstance("SHA-256")
+                                .digest(text.getBytes(StandardCharsets.UTF_8));
+                if (!HexFormat.of().formatHex(digest).equals(expectedSha256)) {
+                    throw new IllegalStateException(
+                            "embedded "
+                                    + name
+                                    + " does not match its SHA-256; the script file was altered");
+                }
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException("SHA-256 is not available", e);
+            }
+            return new FileContent(text, TextFormat.UTF8, executable);
         }
-      }
-      if (difference.category().endsWith("epository")
-          && difference.before().contains("file:")
-          && difference.after().contains("file:")) {
-        return Optional.of(
-            "Maven 4 resolves ${basedir} in an inherited repository URL against the declaring POM");
-      }
-      if (difference.category().equals("managedPlugin")
-          && defaultGroup
-          && difference.after().isEmpty()) {
-        return Optional.of("Maven 4 super POM no longer manages this plugin version");
-      }
-      if (difference.category().endsWith("epository") && difference.key().equals("central")) {
-        return Optional.of("Maven 4 does not list Maven Central in the effective POM");
-      }
-      boolean defaultedProperty =
-          difference.category().equals("property")
-              && difference.before().isEmpty()
-              && Set.of(
-                      "project.build.outputTimestamp",
-                      "project.build.sourceEncoding",
-                      "project.reporting.outputEncoding")
-                  .contains(difference.key());
-      return defaultedProperty ? Optional.of("Maven 4 super POM default") : Optional.empty();
     }
-  }
-
-  /** Runs Maven before and after the migration and classifies the effective POM differences. */
-  static final class Verifier {
-    private static final String EFFECTIVE_POM =
-        "org.apache.maven.plugins:maven-help-plugin:3.5.1:effective-pom";
-    private static final Pattern MAVEN_VERSION = Pattern.compile("Apache Maven (\\d+)\\.");
-
-    private final Path projectDir;
-    private final Options options;
-    private final ProcessRunner processes;
-    private final PrintStream progress;
-    private final List<Rule> rules;
-
-    /**
-     * Creates the verifier.
-     *
-     * @param projectDir the project directory
-     * @param options command line options (Maven commands)
-     * @param processes runner for Maven
-     * @param progress stream for progress messages
-     * @param rules the active rules, asked to explain differences
-     */
-    Verifier(
-        Path projectDir,
-        Options options,
-        ProcessRunner processes,
-        PrintStream progress,
-        List<Rule> rules) {
-      this.projectDir = projectDir;
-      this.options = options;
-      this.processes = processes;
-      this.progress = progress;
-      this.rules = rules;
-    }
-
-    /**
-     * Verifies a migration.
-     *
-     * @param result the computed migration
-     * @param write writes the migrated files; called exactly once, after the "before" state was
-     *     captured (or immediately if verification has to be skipped)
-     * @return the verification outcome
-     */
-    VerifyResult verify(MigrationResult result, Runnable write) {
-      List<String> attempts = new ArrayList<>();
-      Optional<List<String>> maven3 =
-          locate(3, options.maven3Command(), List.of(List.of("mvn"), wrapper()), attempts);
-      if (maven3.isEmpty()) {
-        write.run();
-        return VerifyResult.skipped(
-            "no working Maven 3 found (--mvn3, mvn on the PATH, project wrapper)."
-                + describe(attempts));
-      }
-      List<String> problems = new ArrayList<>();
-      progress.println("verify: running Maven 3 on the original project ...");
-      Optional<String> before = capture(maven3.get(), "Maven 3, before", problems);
-      write.run();
-      return compareWithMigrated(result, before, problems);
-    }
-
-    private VerifyResult compareWithMigrated(
-        MigrationResult result, Optional<String> before, List<String> problems) {
-      List<String> attempts = new ArrayList<>();
-      Optional<List<String>> maven4 =
-          locate(4, options.maven4Command(), List.of(wrapper(), List.of("mvn")), attempts);
-      if (maven4.isEmpty()) {
-        return VerifyResult.skipped(
-            "no working Maven 4 found (--mvn4, migrated wrapper, mvn on the PATH)."
-                + describe(attempts));
-      }
-      progress.println("verify: running Maven 4 on the migrated project ...");
-      Optional<String> after = capture(maven4.get(), "Maven 4, after", problems);
-      if (before.isEmpty() || after.isEmpty()) {
-        return new VerifyResult(Optional.empty(), problems, List.of(), List.of());
-      }
-      List<Difference> differences =
-          EffectivePoms.compare(
-              EffectivePoms.entries(before.get()), EffectivePoms.entries(after.get()));
-      return classify(result, differences, problems);
-    }
-
-    private VerifyResult classify(
-        MigrationResult result, List<Difference> differences, List<String> problems) {
-      List<ExplainedDifference> expected = new ArrayList<>();
-      List<Difference> unexpected = new ArrayList<>();
-      Set<String> applied = result.appliedRules();
-      Set<String> edited = editedProperties(result);
-      for (Difference difference : differences) {
-        boolean editedProperty =
-            difference.category().equals("property") && edited.contains(difference.key());
-        Optional<String> explanation =
-            EffectivePoms.explainedByMaven(difference)
-                .or(() ->
-                    Optional.of("property edited by the migration, see the change log")
-                        .filter(e -> editedProperty))
-                .or(() ->
-                    rules.stream()
-                        .filter(r -> applied.contains(r.info().id()) && r.explains(difference))
-                        .map(r -> "rule " + r.info().id())
-                        .findFirst());
-        if (explanation.isPresent()) {
-          expected.add(new ExplainedDifference(difference, explanation.get()));
-        } else {
-          unexpected.add(difference);
-        }
-      }
-      return new VerifyResult(Optional.empty(), problems, expected, unexpected);
-    }
-
-    /** Returns the names of the POM properties whose definition the migration changed. */
-    private static Set<String> editedProperties(MigrationResult result) {
-      Set<String> edited = new HashSet<>();
-      for (Pom after : result.after().poms()) {
-        Map<String, String> before =
-            result.before().pom(after.path()).map(Pom::properties).orElse(Map.of());
-        after
-            .properties()
-            .forEach((name, value) -> {
-              if (!value.equals(before.get(name))) {
-                edited.add(name);
-              }
-            });
-      }
-      return edited;
-    }
-
-    private List<String> wrapper() {
-      boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-      Path script = projectDir.resolve(windows ? "mvnw.cmd" : "mvnw");
-      if (!Files.isRegularFile(script)) {
-        return List.of();
-      }
-      return windows ? List.of(script.toString()) : List.of("sh", script.toString());
-    }
-
-    private Optional<List<String>> locate(
-        int major,
-        Optional<String> explicit,
-        List<List<String>> candidates,
-        List<String> attempts) {
-      List<List<String>> commands =
-          explicit.map(c -> List.of(List.of(c.trim().split("\\s+")))).orElse(candidates);
-      for (List<String> command : commands) {
-        if (command.isEmpty()) {
-          continue;
-        }
-        List<String> probe = new ArrayList<>(command);
-        probe.add("-v");
-        String output = processes.run(probe, projectDir).output();
-        Matcher version = MAVEN_VERSION.matcher(output);
-        if (version.find() && Integer.parseInt(version.group(1)) == major) {
-          return Optional.of(command);
-        }
-        String firstLine =
-            output.lines().filter(l -> !l.isBlank()).findFirst().orElse("(no output)");
-        attempts.add(command.get(0) + " -v: " + firstLine.trim());
-      }
-      return Optional.empty();
-    }
-
-    private static String describe(List<String> attempts) {
-      return attempts.isEmpty() ? "" : " Tried: " + String.join(" | ", attempts);
-    }
-
-    private Optional<String> capture(List<String> maven, String label, List<String> problems) {
-      ProcessResult validate = processes.run(command(maven, "validate"), projectDir);
-      if (validate.exitCode() != 0) {
-        problems.add(
-            label
-                + ": 'validate' failed:"
-                + System.lineSeparator()
-                + errorLines(validate.output()));
-        return Optional.empty();
-      }
-      ProcessResult effective = processes.run(command(maven, EFFECTIVE_POM), projectDir);
-      Optional<String> xml =
-          effective.exitCode() == 0 ? EffectivePoms.extract(effective.output()) : Optional.empty();
-      if (xml.isEmpty()) {
-        problems.add(
-            label
-                + ": 'help:effective-pom' failed:"
-                + System.lineSeparator()
-                + errorLines(effective.output()));
-      }
-      return xml;
-    }
-
-    private static List<String> command(List<String> maven, String goal) {
-      List<String> command = new ArrayList<>(maven);
-      command.addAll(List.of("-B", "-ntp", goal));
-      return command;
-    }
-
-    private static String errorLines(String output) {
-      List<String> errors =
-          output.lines().filter(l -> l.contains("ERROR") || l.contains("FATAL")).limit(15).toList();
-      List<String> shown = errors.isEmpty() ? output.lines().limit(15).toList() : errors;
-      return shown.stream()
-          .map(l -> "    " + l)
-          .collect(Collectors.joining(System.lineSeparator()));
-    }
-  }
-
-  // Section 10: Reporting
-
-  /**
-   * Everything the final report shows.
-   *
-   * @param projectDir absolute project directory
-   * @param dryRun whether nothing was written
-   * @param result the migration outcome
-   * @param verification outcome of --verify, empty if it was not requested
-   * @param diffs unified diff per changed file, filled for dry runs
-   */
-  record Report(
-      String projectDir,
-      boolean dryRun,
-      MigrationResult result,
-      Optional<VerifyResult> verification,
-      Map<String, String> diffs) {
-
-    /**
-     * Assembles the report.
-     *
-     * @param projectDir the project directory
-     * @param options command line options
-     * @param result the migration outcome
-     * @param verification outcome of --verify
-     * @return the report
-     */
-    static Report of(
-        Path projectDir,
-        Options options,
-        MigrationResult result,
-        Optional<VerifyResult> verification) {
-      Map<String, String> diffs = new LinkedHashMap<>();
-      if (options.dryRun()) {
-        for (String file : result.changedFiles()) {
-          String before = result.before().file(file).map(TextFile::text).orElse("");
-          String after = result.after().file(file).map(TextFile::text).orElseThrow();
-          diffs.put(file, UnifiedDiff.of(file, before, after));
-        }
-      }
-      return new Report(projectDir.toString(), options.dryRun(), result, verification, diffs);
-    }
-  }
-
-  /** Minimal unified diff (three lines of context) for the dry run. */
-  static final class UnifiedDiff {
-    private static final int CONTEXT = 3;
-    private static final long MAX_CELLS = 4_000_000L;
-
-    private UnifiedDiff() {}
-
-    /**
-     * Creates a unified diff of two texts.
-     *
-     * @param file file name for the header
-     * @param before old content
-     * @param after new content
-     * @return the diff in unified format, empty if the texts are equal
-     */
-    static String of(String file, String before, String after) {
-      List<String> a = before.isEmpty() ? List.of() : Arrays.asList(before.split("\\r?\\n", -1));
-      List<String> b = after.isEmpty() ? List.of() : Arrays.asList(after.split("\\r?\\n", -1));
-      List<String> ops = operations(a, b);
-      StringBuilder out = new StringBuilder("--- a/" + file + "\n+++ b/" + file + "\n");
-      int index = 0;
-      int lineA = 1;
-      int lineB = 1;
-      boolean any = false;
-      while (index < ops.size()) {
-        if (ops.get(index).charAt(0) == ' ') {
-          index++;
-          lineA++;
-          lineB++;
-          continue;
-        }
-        int start = Math.max(0, index - CONTEXT);
-        int end = hunkEnd(ops, index);
-        int startA = lineA - (index - start);
-        int startB = lineB - (index - start);
-        long countA = ops.subList(start, end).stream().filter(o -> o.charAt(0) != '+').count();
-        long countB = ops.subList(start, end).stream().filter(o -> o.charAt(0) != '-').count();
-        out.append("@@ -")
-            .append(startA)
-            .append(',')
-            .append(countA)
-            .append(" +")
-            .append(startB)
-            .append(',')
-            .append(countB)
-            .append(" @@\n");
-        for (String op : ops.subList(start, end)) {
-          out.append(op).append('\n');
-        }
-        for (String op : ops.subList(index, end)) {
-          lineA += op.charAt(0) != '+' ? 1 : 0;
-          lineB += op.charAt(0) != '-' ? 1 : 0;
-        }
-        index = end;
-        any = true;
-      }
-      return any ? out.toString() : "";
-    }
-
-    private static int hunkEnd(List<String> ops, int firstChange) {
-      int end = firstChange;
-      int unchanged = 0;
-      for (int i = firstChange; i < ops.size() && unchanged <= 2 * CONTEXT; i++) {
-        if (ops.get(i).charAt(0) == ' ') {
-          unchanged++;
-        } else {
-          unchanged = 0;
-          end = i + 1;
-        }
-      }
-      return Math.min(ops.size(), end + CONTEXT);
-    }
-
-    private static List<String> operations(List<String> a, List<String> b) {
-      int prefix = 0;
-      while (prefix < a.size() && prefix < b.size() && a.get(prefix).equals(b.get(prefix))) {
-        prefix++;
-      }
-      int suffix = 0;
-      while (suffix < a.size() - prefix
-          && suffix < b.size() - prefix
-          && a.get(a.size() - 1 - suffix).equals(b.get(b.size() - 1 - suffix))) {
-        suffix++;
-      }
-      List<String> ops = new ArrayList<>();
-      a.subList(0, prefix).forEach(l -> ops.add(" " + l));
-      ops.addAll(
-          middle(a.subList(prefix, a.size() - suffix), b.subList(prefix, b.size() - suffix)));
-      a.subList(a.size() - suffix, a.size()).forEach(l -> ops.add(" " + l));
-      return ops;
-    }
-
-    private static List<String> middle(List<String> a, List<String> b) {
-      List<String> ops = new ArrayList<>();
-      if ((long) a.size() * b.size() > MAX_CELLS) {
-        a.forEach(l -> ops.add("-" + l));
-        b.forEach(l -> ops.add("+" + l));
-        return ops;
-      }
-      int[][] lcs = new int[a.size() + 1][b.size() + 1];
-      for (int i = a.size() - 1; i >= 0; i--) {
-        for (int j = b.size() - 1; j >= 0; j--) {
-          lcs[i][j] =
-              a.get(i).equals(b.get(j))
-                  ? lcs[i + 1][j + 1] + 1
-                  : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-        }
-      }
-      int i = 0;
-      int j = 0;
-      while (i < a.size() || j < b.size()) {
-        if (i < a.size() && j < b.size() && a.get(i).equals(b.get(j))) {
-          ops.add(" " + a.get(i));
-          i++;
-          j++;
-        } else if (i < a.size() && (j == b.size() || lcs[i + 1][j] >= lcs[i][j + 1])) {
-          ops.add("-" + a.get(i++));
-        } else {
-          ops.add("+" + b.get(j++));
-        }
-      }
-      return ops;
-    }
-  }
-
-  /** Renders reports; pure string building. */
-  static final class Reports {
-    private static final String NL = System.lineSeparator();
-
-    private Reports() {}
-
-    /**
-     * Renders the human readable report.
-     *
-     * @param report the report
-     * @return the text
-     */
-    static String text(Report report) {
-      MigrationResult result = report.result();
-      StringBuilder out = new StringBuilder();
-      out.append("Maven 3 -> Maven 4 migration, target: Apache Maven ")
-          .append(TARGET_MAVEN_VERSION)
-          .append(NL);
-      out.append("Project: ").append(report.projectDir()).append(NL);
-      out.append("Mode:    ")
-          .append(report.dryRun() ? "dry run (nothing is written)" : "apply")
-          .append(NL);
-      report.diffs().values().forEach(d -> out.append(NL).append(d));
-      out.append(NL).append("Changes (").append(result.changes().size()).append("):").append(NL);
-      result.changes().forEach(c -> out.append("  ").append(line(c)).append(NL));
-      out.append(NL)
-          .append("Manual follow-ups (")
-          .append(result.followUps().size())
-          .append("):")
-          .append(NL);
-      result.followUps().forEach(c -> out.append("  ").append(line(c)).append(NL));
-      out.append(NL)
-          .append("Why (rule: purpose; full rationale and sources: --list-rules):")
-          .append(NL);
-      reportedRules(result)
-          .forEach(r -> out.append("  ").append(r.id()).append(": ").append(r.title()).append(NL));
-      out.append(NL).append(java(result.java()));
-      report.verification().ifPresent(v -> out.append(NL).append(verification(v)));
-      out.append(NL).append("Summary: ").append(result.changes().size()).append(" change(s) in ");
-      out.append(result.changedFiles().size())
-          .append(" file(s), ")
-          .append(result.followUps().size());
-      out.append(" manual follow-up(s), minimum build JDK ")
-          .append(result.java().minimum())
-          .append(".");
-      out.append(report.dryRun() ? " Nothing was written (dry run)." : "").append(NL);
-      return out.toString();
-    }
-
-    /** Returns the descriptions of the rules that appear in the change log or the follow-ups. */
-    private static List<RuleInfo> reportedRules(MigrationResult result) {
-      Set<String> ids = new HashSet<>();
-      result.changes().forEach(c -> ids.add(c.ruleId()));
-      result.followUps().forEach(c -> ids.add(c.ruleId()));
-      return RuleRegistry.all().stream().map(Rule::info).filter(i -> ids.contains(i.id())).toList();
-    }
-
-    private static Map<String, Object> ruleJson(RuleInfo info) {
-      Map<String, Object> map = new LinkedHashMap<>();
-      map.put("id", info.id());
-      map.put("kind", info.kind().name());
-      map.put("title", info.title());
-      map.put("rationale", info.rationale());
-      map.put("sources", info.sources());
-      return map;
-    }
-
-    private static String line(LogEntry entry) {
-      String position = entry.line() > 0 ? entry.file() + ":" + entry.line() : entry.file();
-      return position + "  [" + entry.ruleId() + "] " + entry.message();
-    }
-
-    private static String java(JavaRequirement java) {
-      StringBuilder out = new StringBuilder("Java:" + NL);
-      out.append("  Minimum JDK to run the build: ").append(java.minimum()).append(NL);
-      java.contributions()
-          .forEach(c ->
-              out.append("    Java ").append(c.java()).append(": ").append(c.subject()).append(NL));
-      if (!java.unknown().isEmpty()) {
-        out.append("  Requirement not determined (artifact not in the local repository): ");
-        out.append(String.join(", ", java.unknown())).append(NL);
-      }
-      return out.toString();
-    }
-
-    private static String verification(VerifyResult verification) {
-      StringBuilder out = new StringBuilder("Verification:" + NL);
-      if (verification.skipped().isPresent()) {
-        return out.append("  SKIPPED: ").append(verification.skipped().get()).append(NL).toString();
-      }
-      verification.problems().forEach(p -> out.append("  PROBLEM: ").append(p).append(NL));
-      out.append("  Expected effective POM differences (")
-          .append(verification.expected().size())
-          .append("):")
-          .append(NL);
-      Map<String, List<String>> expected = new LinkedHashMap<>();
-      for (ExplainedDifference explained : verification.expected()) {
-        String text = difference(explained.difference()) + "  [" + explained.explanation() + "]";
-        expected
-            .computeIfAbsent(text, k -> new ArrayList<>())
-            .add(explained.difference().project());
-      }
-      expected.forEach((text, projects) ->
-          out.append("    ").append(text).append(projects(projects)).append(NL));
-      out.append("  WARNING, unexplained differences (")
-          .append(verification.unexpected().size())
-          .append("):")
-          .append(NL);
-      Map<String, List<String>> unexpected = new LinkedHashMap<>();
-      verification
-          .unexpected()
-          .forEach(d ->
-              unexpected.computeIfAbsent(difference(d), k -> new ArrayList<>()).add(d.project()));
-      unexpected.forEach((text, projects) ->
-          out.append("    ").append(text).append(projects(projects)).append(NL));
-      return out.toString();
-    }
-
-    private static String projects(List<String> projects) {
-      return projects.size() == 1
-          ? "  (" + projects.get(0) + ")"
-          : "  (" + projects.size() + " projects)";
-    }
-
-    private static String difference(Difference difference) {
-      return difference.category()
-          + " "
-          + difference.key()
-          + ": "
-          + shorten(difference.before())
-          + " -> "
-          + shorten(difference.after());
-    }
-
-    private static String shorten(String value) {
-      if (value.isEmpty()) {
-        return "(absent)";
-      }
-      return value.length() > 160 ? value.substring(0, 157) + "..." : value;
-    }
-
-    /**
-     * Renders the rule catalogue for {@code --list-rules}.
-     *
-     * @param rules all rules
-     * @return the text
-     */
-    static String ruleCatalogue(List<Rule> rules) {
-      StringBuilder out =
-          new StringBuilder(
-              "Rules for Apache Maven " + TARGET_MAVEN_VERSION + ", in execution order:" + NL);
-      for (Rule rule : rules) {
-        RuleInfo info = rule.info();
-        out.append(NL).append(info.id()).append("  [").append(info.kind());
-        out.append(info.enabledByDefault() ? "" : ", opt-in").append("]").append(NL);
-        out.append("  ").append(info.title()).append(NL);
-        out.append("  Why: ").append(info.rationale()).append(NL);
-        info.sources().forEach(s -> out.append("  Source: ").append(s).append(NL));
-      }
-      return out.toString();
-    }
-
-    /**
-     * Renders the machine readable report.
-     *
-     * <p>The structure is stable; fields are only ever added. See README.md for the schema.
-     *
-     * @param report the report
-     * @return one JSON document followed by a line break
-     */
-    static String json(Report report) {
-      MigrationResult result = report.result();
-      Map<String, Object> root = new LinkedHashMap<>();
-      root.put("schemaVersion", 1);
-      root.put("targetMavenVersion", TARGET_MAVEN_VERSION);
-      root.put("projectDir", report.projectDir());
-      root.put("dryRun", report.dryRun());
-      root.put("changedFiles", result.changedFiles());
-      root.put("changes", result.changes().stream().map(Reports::entry).toList());
-      root.put("followUps", result.followUps().stream().map(Reports::entry).toList());
-      root.put("rules", reportedRules(result).stream().map(Reports::ruleJson).toList());
-      Map<String, Object> java = new LinkedHashMap<>();
-      java.put("minimumBuildJdk", result.java().minimum());
-      java.put(
-          "contributions",
-          result.java().contributions().stream().map(Reports::contribution).toList());
-      java.put("undetermined", result.java().unknown());
-      root.put("java", java);
-      List<Object> diffs = new ArrayList<>();
-      report.diffs().forEach((file, diff) -> diffs.add(Map.of("file", file, "unifiedDiff", diff)));
-      root.put("diffs", diffs);
-      report.verification().ifPresent(v -> root.put("verification", verificationJson(v)));
-      return Json.write(root) + NL;
-    }
-
-    private static Map<String, Object> entry(LogEntry entry) {
-      Map<String, Object> map = new LinkedHashMap<>();
-      map.put("rule", entry.ruleId());
-      map.put("kind", entry.kind().name());
-      map.put("file", entry.file());
-      map.put("line", entry.line());
-      map.put("message", entry.message());
-      return map;
-    }
-
-    private static Map<String, Object> contribution(JavaContribution contribution) {
-      Map<String, Object> map = new LinkedHashMap<>();
-      map.put("java", contribution.java());
-      map.put("subject", contribution.subject());
-      map.put("evidence", contribution.evidence());
-      return map;
-    }
-
-    private static Map<String, Object> verificationJson(VerifyResult verification) {
-      Map<String, Object> map = new LinkedHashMap<>();
-      map.put("skipped", verification.skipped().orElse(""));
-      map.put("failed", verification.failed());
-      map.put("problems", verification.problems());
-      map.put(
-          "expectedDifferences",
-          verification.expected().stream()
-              .map(e -> {
-                Map<String, Object> entry = differenceJson(e.difference());
-                entry.put("explanation", e.explanation());
-                return entry;
-              })
-              .toList());
-      map.put(
-          "unexpectedDifferences",
-          verification.unexpected().stream().map(Reports::differenceJson).toList());
-      return map;
-    }
-
-    private static Map<String, Object> differenceJson(Difference difference) {
-      Map<String, Object> map = new LinkedHashMap<>();
-      map.put("project", difference.project());
-      map.put("category", difference.category());
-      map.put("key", difference.key());
-      map.put("before", difference.before());
-      map.put("after", difference.after());
-      return map;
-    }
-  }
-
-  /** Minimal JSON writer for maps, lists, strings, numbers and booleans. */
-  static final class Json {
-    private Json() {}
-
-    /**
-     * Serialises a value.
-     *
-     * @param value a Map, Collection, String, Number or Boolean, nested arbitrarily
-     * @return compact JSON text
-     */
-    static String write(Object value) {
-      if (value instanceof Map<?, ?> map) {
-        return map.entrySet().stream()
-            .map(e -> write(String.valueOf(e.getKey())) + ":" + write(e.getValue()))
-            .collect(Collectors.joining(",", "{", "}"));
-      }
-      if (value instanceof Collection<?> collection) {
-        return collection.stream().map(Json::write).collect(Collectors.joining(",", "[", "]"));
-      }
-      if (value instanceof Number || value instanceof Boolean) {
-        return value.toString();
-      }
-      return quote(String.valueOf(value));
-    }
-
-    private static String quote(String text) {
-      StringBuilder out = new StringBuilder("\"");
-      for (char c : text.toCharArray()) {
-        switch (c) {
-          case '"' -> out.append("\\\"");
-          case '\\' -> out.append("\\\\");
-          case '\n' -> out.append("\\n");
-          case '\r' -> out.append("\\r");
-          case '\t' -> out.append("\\t");
-          default -> out.append(c < 0x20 ? String.format("\\u%04x", (int) c) : String.valueOf(c));
-        }
-      }
-      return out.append('"').toString();
-    }
-  }
-
-  // Section 11: Disk and process I/O (the only impure code)
-
-  /**
-   * Result of an external command.
-   *
-   * @param exitCode the exit code, or -1 if the command could not be started or timed out
-   * @param output standard output and standard error, interleaved
-   */
-  record ProcessResult(int exitCode, String output) {}
-
-  /** Runs external commands; an interface so that tests can fake git and Maven. */
-  interface ProcessRunner {
-    /**
-     * Runs a command and waits for it.
-     *
-     * @param command program and arguments
-     * @param directory working directory
-     * @return exit code and output; never throws for a failing or missing program
-     */
-    ProcessResult run(List<String> command, Path directory);
-  }
-
-  /** Runs commands as real processes. */
-  static final class DiskProcessRunner implements ProcessRunner {
-    private static final long TIMEOUT_MINUTES = 60;
-
-    @Override
-    public ProcessResult run(List<String> command, Path directory) {
-      List<String> full = new ArrayList<>();
-      if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
-        full.addAll(List.of("cmd.exe", "/c"));
-      }
-      full.addAll(command);
-      try {
-        Process process =
-            new ProcessBuilder(full)
-                .directory(directory.toFile())
-                .redirectErrorStream(true)
-                .start();
-        process.getOutputStream().close();
-        String output;
-        try (InputStream stream = process.getInputStream()) {
-          output = new String(stream.readAllBytes(), Charset.defaultCharset());
-        }
-        if (!process.waitFor(TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
-          process.destroyForcibly();
-          return new ProcessResult(-1, output + System.lineSeparator() + "(timed out)");
-        }
-        return new ProcessResult(process.exitValue(), output);
-      } catch (IOException e) {
-        return new ProcessResult(-1, String.valueOf(e.getMessage()));
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return new ProcessResult(-1, "interrupted");
-      }
-    }
-  }
-
-  /** Protects uncommitted work: detects a dirty Git working tree. */
-  static final class GitGuard {
-    private GitGuard() {}
-
-    /**
-     * Checks the project directory for uncommitted changes.
-     *
-     * @param projectDir the project directory
-     * @param processes runner for git
-     * @return a description of the problem; empty if the directory is clean or not under Git
-     */
-    static Optional<String> uncommittedChanges(Path projectDir, ProcessRunner processes) {
-      ProcessResult inside =
-          processes.run(List.of("git", "rev-parse", "--is-inside-work-tree"), projectDir);
-      if (inside.exitCode() != 0 || !inside.output().trim().equals("true")) {
-        boolean repository =
-            Stream.iterate(projectDir, Objects::nonNull, Path::getParent)
-                .anyMatch(p -> Files.exists(p.resolve(".git")));
-        boolean gitMissing = processes.run(List.of("git", "--version"), projectDir).exitCode() != 0;
-        return repository && gitMissing
-            ? Optional.of(
-                "The project is a Git repository, but git cannot be run to check for uncommitted"
-                    + " changes.")
-            : Optional.empty();
-      }
-      ProcessResult status =
-          processes.run(List.of("git", "status", "--porcelain", "--", "."), projectDir);
-      long changed = status.output().lines().filter(l -> !l.isBlank()).count();
-      return status.exitCode() == 0 && changed == 0
-          ? Optional.empty()
-          : Optional.of("The Git working tree has uncommitted changes (" + changed + " path(s)).");
-    }
-  }
-
-  /** Reads a project directory into an immutable {@link Project}. */
-  static final class DiskProjectLoader {
-    private static final Set<String> SKIPPED_DIRECTORIES = Set.of("target", "node_modules");
-    private static final Set<String> VISIBLE_DOT_DIRECTORIES =
-        Set.of(".mvn", ".github", ".circleci", ".devcontainer");
-    private static final Set<String> MVN_FILES =
-        Set.of(
-            ".mvn/maven.config",
-            ".mvn/jvm.config",
-            ".mvn/extensions.xml",
-            ".mvn/wrapper/maven-wrapper.properties");
-    private static final Pattern CONTEXT_FILE =
-        Pattern.compile(
-            "(^|.*/)("
-                + String.join(
-                    "|",
-                    "\\.github/workflows/[^/]+\\.ya?ml",
-                    "\\.gitlab-ci\\.yml",
-                    "Jenkinsfile[^/]*",
-                    "Dockerfile[^/]*",
-                    "[^/]+\\.Dockerfile",
-                    "azure-pipelines\\.ya?ml",
-                    "\\.travis\\.yml",
-                    "\\.circleci/config\\.yml",
-                    "bitbucket-pipelines\\.yml",
-                    "\\.sdkmanrc",
-                    "\\.tool-versions",
-                    "\\.java-version",
-                    "docker-compose[^/]*\\.ya?ml",
-                    "\\.devcontainer/devcontainer\\.json")
-                + ")$");
-    private static final long MAX_CONTEXT_BYTES = 1_000_000;
-
-    private DiskProjectLoader() {}
-
-    /**
-     * Loads a project.
-     *
-     * @param projectDir the project directory
-     * @param localRepository the local repository to read parent POMs and plugins from
-     * @return the project snapshot
-     * @throws MigrationException if the directory contains no POM or a file cannot be read
-     */
-    static Project load(Path projectDir, Path localRepository) {
-      Map<String, byte[]> poms = new TreeMap<>();
-      Map<String, byte[]> mvnFiles = new TreeMap<>();
-      Map<String, String> context = new TreeMap<>();
-      try {
-        Files.walkFileTree(projectDir, new Collector(projectDir, poms, mvnFiles, context));
-      } catch (IOException e) {
-        throw new MigrationException("Cannot read " + projectDir + ": " + e.getMessage(), e);
-      }
-      Set<String> managed = managedPoms(poms);
-      if (managed.isEmpty()) {
-        throw new MigrationException(
-            "No pom.xml found in " + projectDir + " (outside of src/ and target/).");
-      }
-      List<TextFile> files = new ArrayList<>();
-      managed.forEach(path -> files.add(TextFile.decode(path, poms.get(path))));
-      mvnFiles.forEach((path, bytes) -> files.add(TextFile.decodeLeniently(path, bytes)));
-      Set<String> unmanaged = new TreeSet<>(poms.keySet());
-      unmanaged.removeAll(managed);
-      return Project.of(
-          files,
-          new DiskSurroundings(projectDir, localRepository, context, unmanaged, poms.keySet()));
-    }
-
-    /**
-     * Selects the POMs that belong to the build: every POM outside {@code src/} and {@code
-     * target/}, plus everything reachable from those through modules or {@code relativePath}.
-     */
-    private static Set<String> managedPoms(Map<String, byte[]> poms) {
-      Map<String, Pom> parsed = new HashMap<>();
-      for (Map.Entry<String, byte[]> entry : poms.entrySet()) {
-        try {
-          parsed.put(
-              entry.getKey(),
-              Pom.parse(
-                  entry.getKey(),
-                  new String(entry.getValue(), StandardCharsets.UTF_8),
-                  Origin.PROJECT));
-        } catch (MigrationException e) {
-          // Unparseable POMs below src/ are templates; outside they are reported when decoded.
-        }
-      }
-      Deque<String> queue = new ArrayDeque<>();
-      poms.keySet().stream().filter(p -> !("/" + p).contains("/src/")).forEach(queue::add);
-      Set<String> managed = new TreeSet<>();
-      while (!queue.isEmpty()) {
-        String path = queue.removeFirst();
-        Pom pom = parsed.get(path);
-        if (!managed.add(path) || pom == null) {
-          continue;
-        }
-        List<String> references =
-            new ArrayList<>(pom.moduleEntries().stream().map(Element::text).toList());
-        pom.parentElement()
-            .map(p -> p.childText("relativePath").orElse(".."))
-            .filter(r -> !r.isEmpty())
-            .ifPresent(references::add);
-        for (String reference : references) {
-          String target = ProjectPaths.resolve(pom.directory(), reference);
-          Stream.of(target, target.isEmpty() ? "pom.xml" : target + "/pom.xml")
-              .filter(poms::containsKey)
-              .forEach(queue::add);
-        }
-      }
-      return managed;
-    }
-
-    /** File visitor that sorts the files of the project directory into the three groups. */
-    private static final class Collector extends SimpleFileVisitor<Path> {
-      private final Path root;
-      private final Map<String, byte[]> poms;
-      private final Map<String, byte[]> mvnFiles;
-      private final Map<String, String> context;
-
-      Collector(
-          Path root,
-          Map<String, byte[]> poms,
-          Map<String, byte[]> mvnFiles,
-          Map<String, String> context) {
-        this.root = root;
-        this.poms = poms;
-        this.mvnFiles = mvnFiles;
-        this.context = context;
-      }
-
-      @Override
-      public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-        String name = dir.equals(root) ? "" : dir.getFileName().toString();
-        boolean hidden = name.startsWith(".") && !VISIBLE_DOT_DIRECTORIES.contains(name);
-        return hidden || SKIPPED_DIRECTORIES.contains(name)
-            ? FileVisitResult.SKIP_SUBTREE
-            : FileVisitResult.CONTINUE;
-      }
-
-      @Override
-      public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-        String path = root.relativize(file).toString().replace('\\', '/');
-        if (!attrs.isRegularFile()) {
-          return FileVisitResult.CONTINUE;
-        }
-        if (ProjectPaths.name(path).equals("pom.xml")) {
-          poms.put(path, Files.readAllBytes(file));
-        } else if (MVN_FILES.stream()
-            .anyMatch(suffix -> path.equals(suffix) || path.endsWith("/" + suffix))) {
-          mvnFiles.put(path, Files.readAllBytes(file));
-        } else if (CONTEXT_FILE.matcher(path).matches() && attrs.size() < MAX_CONTEXT_BYTES) {
-          context.put(path, new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
-        }
-        return FileVisitResult.CONTINUE;
-      }
-
-      @Override
-      public FileVisitResult visitFileFailed(Path file, IOException e) {
-        return FileVisitResult.CONTINUE;
-      }
-    }
-  }
-
-  /** Facts read from disk on demand; reads only, never writes. */
-  static final class DiskSurroundings implements Surroundings {
-    private static final int MAX_FILES = 20_000;
-    private static final int MAX_CLASSES = 25;
-    private static final Pattern REQUIRED_JAVA =
-        Pattern.compile("<requiredJavaVersion>\\s*[\\[(]?\\s*([0-9.]+)");
-
-    private final Path projectDir;
-    private final Path localRepository;
-    private final Map<String, String> contextFiles;
-    private final Set<String> unmanagedPoms;
-    private final Set<String> allPoms;
-    private final Map<Path, OptionalInt> inspected = new HashMap<>();
-
-    /**
-     * Creates the surroundings of a project directory.
-     *
-     * @param projectDir the project directory
-     * @param localRepository the local repository to read from
-     * @param contextFiles out-of-scope files that may pin versions
-     * @param unmanagedPoms POMs that are not part of the build
-     * @param allPoms every {@code pom.xml} found in the project directory
-     */
-    DiskSurroundings(
-        Path projectDir,
-        Path localRepository,
-        Map<String, String> contextFiles,
-        Set<String> unmanagedPoms,
-        Set<String> allPoms) {
-      this.projectDir = projectDir;
-      this.localRepository = localRepository;
-      this.contextFiles = Map.copyOf(contextFiles);
-      this.unmanagedPoms = Set.copyOf(unmanagedPoms);
-      this.allPoms = Set.copyOf(allPoms);
-    }
-
-    /**
-     * Returns the default local repository.
-     *
-     * @return {@code ~/.m2/repository}
-     */
-    static Path defaultRepository() {
-      return Path.of(System.getProperty("user.home", "."), ".m2", "repository");
-    }
-
-    @Override
-    public Optional<String> readFile(String path) {
-      return read(projectDir.resolve(path).normalize());
-    }
-
-    @Override
-    public Optional<String> repositoryPom(String groupId, String artifactId, String version) {
-      return read(artifact(groupId, artifactId, version, ".pom"));
-    }
-
-    private static Optional<String> read(Path file) {
-      try {
-        return Files.isRegularFile(file)
-            ? Optional.of(new String(Files.readAllBytes(file), StandardCharsets.UTF_8))
-            : Optional.empty();
-      } catch (IOException e) {
-        return Optional.empty();
-      }
-    }
-
-    private Path artifact(String groupId, String artifactId, String version, String extension) {
-      Path directory =
-          localRepository.resolve(groupId.replace('.', '/')).resolve(artifactId).resolve(version);
-      return directory.resolve(artifactId + "-" + version + extension);
-    }
-
-    @Override
-    public OptionalInt requiredJava(String groupId, String artifactId, String version) {
-      Path jar = artifact(groupId, artifactId, version, ".jar");
-      return inspected.computeIfAbsent(jar, DiskSurroundings::inspect);
-    }
-
-    private static OptionalInt inspect(Path jar) {
-      if (!Files.isRegularFile(jar)) {
-        return OptionalInt.empty();
-      }
-      try (ZipFile zip = new ZipFile(jar.toFile())) {
-        int required = 0;
-        ZipEntry descriptor = zip.getEntry("META-INF/maven/plugin.xml");
-        if (descriptor != null) {
-          Matcher matcher =
-              REQUIRED_JAVA.matcher(
-                  new String(
-                      zip.getInputStream(descriptor).readAllBytes(), StandardCharsets.UTF_8));
-          required = matcher.find() ? Versions.javaFeature(matcher.group(1)).orElse(0) : 0;
-        }
-        int classes = 0;
-        Enumeration<? extends ZipEntry> entries = zip.entries();
-        while (entries.hasMoreElements() && classes < MAX_CLASSES) {
-          ZipEntry entry = entries.nextElement();
-          if (entry.getName().endsWith(".class") && !entry.getName().startsWith("META-INF/")) {
-            byte[] header = zip.getInputStream(entry).readNBytes(8);
-            required =
-                header.length == 8
-                    ? Math.max(required, ((header[6] & 0xFF) << 8 | (header[7] & 0xFF)) - 44)
-                    : required;
-            classes++;
-          }
-        }
-        return required > 0 ? OptionalInt.of(required) : OptionalInt.empty();
-      } catch (IOException e) {
-        return OptionalInt.empty();
-      }
-    }
-
-    @Override
-    public Set<String> fileExtensionsBelow(String directory) {
-      Path start = projectDir.resolve(directory).normalize();
-      if (!start.startsWith(projectDir) || !Files.isDirectory(start)) {
-        return Set.of();
-      }
-      try (Stream<Path> files = Files.walk(start)) {
-        return files
-            .limit(MAX_FILES)
-            .map(p -> p.getFileName().toString())
-            .filter(n -> n.lastIndexOf('.') > 0)
-            .map(n -> n.substring(n.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT))
-            .collect(Collectors.toSet());
-      } catch (IOException | UncheckedIOException e) {
-        return Set.of();
-      }
-    }
-
-    @Override
-    public Map<String, String> contextFiles() {
-      return contextFiles;
-    }
-
-    @Override
-    public Set<String> unmanagedPoms() {
-      return unmanagedPoms;
-    }
-
-    @Override
-    public Set<String> subdirectoriesWithPom(String directory) {
-      String prefix = directory.isEmpty() ? "" : directory + "/";
-      Set<String> result = new TreeSet<>();
-      try (Stream<Path> children = Files.list(projectDir.resolve(directory))) {
-        children
-            .filter(c -> Files.isRegularFile(c.resolve("pom.xml"), LinkOption.NOFOLLOW_LINKS))
-            .forEach(c -> result.add(c.getFileName().toString()));
-      } catch (IOException e) {
-        allPoms.stream()
-            .filter(
-                p -> p.startsWith(prefix) && p.substring(prefix.length()).split("/").length == 2)
-            .forEach(p -> result.add(p.substring(prefix.length()).split("/")[0]));
-      }
-      return result;
-    }
-  }
-
-  /** Writes the migrated files; the only code that modifies the project directory. */
-  static final class DiskWriter {
-    private static final String TEMP_SUFFIX = ".migrate-tmp";
-
-    private DiskWriter() {}
-
-    /**
-     * Writes every file that differs between two snapshots.
-     *
-     * <p>All new contents are first written to temporary files next to their targets; only when
-     * that succeeded for every file are the temporary files moved over the targets (atomically
-     * where the file system allows). A failure while preparing leaves the project untouched.
-     *
-     * @param projectDir the project directory
-     * @param before the project as loaded
-     * @param after the migrated project
-     * @throws MigrationException if a file cannot be written
-     */
-    static void write(Path projectDir, Project before, Project after) {
-      Map<Path, Path> prepared = new LinkedHashMap<>();
-      try {
-        for (TextFile file : after.files().values()) {
-          boolean unchanged =
-              before.file(file.path()).map(f -> f.text().equals(file.text())).orElse(false);
-          if (unchanged) {
-            continue;
-          }
-          Path target = target(projectDir, file.path());
-          Files.createDirectories(target.getParent());
-          Path temp = target.resolveSibling(target.getFileName() + TEMP_SUFFIX);
-          Files.write(temp, file.encode());
-          copyPermissions(target, temp);
-          prepared.put(temp, target);
-        }
-        for (Map.Entry<Path, Path> entry : prepared.entrySet()) {
-          move(entry.getKey(), entry.getValue());
-        }
-      } catch (IOException e) {
-        prepared.keySet().forEach(DiskWriter::deleteQuietly);
-        throw new MigrationException("Writing failed: " + e.getMessage(), e);
-      }
-    }
-
-    private static Path target(Path projectDir, String path) {
-      Path target = projectDir.resolve(path).normalize();
-      boolean allowed =
-          ProjectPaths.name(path).equals("pom.xml") || ("/" + path).contains("/.mvn/");
-      if (!target.startsWith(projectDir) || !allowed) {
-        throw new IllegalStateException("Refusing to write outside the allowed scope: " + path);
-      }
-      return target;
-    }
-
-    private static void copyPermissions(Path original, Path copy) throws IOException {
-      if (Files.exists(original)
-          && Files.getFileStore(original).supportsFileAttributeView("posix")) {
-        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(original);
-        Files.setPosixFilePermissions(copy, permissions);
-      }
-    }
-
-    private static void move(Path temp, Path target) throws IOException {
-      try {
-        Files.move(
-            temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-      } catch (AtomicMoveNotSupportedException e) {
-        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-      }
-    }
-
-    private static void deleteQuietly(Path file) {
-      try {
-        Files.deleteIfExists(file);
-      } catch (IOException e) {
-        // Best effort clean-up of a temporary file; the original file is intact.
-      }
-    }
-  }
 }
