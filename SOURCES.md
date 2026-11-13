@@ -1,103 +1,154 @@
 # Sources
 
-Every source used to design, implement and validate the migration scripts. All sources were accessed on
-**2026-10-22**. "Authoritative" means published or maintained by the Apache Maven project or the OpenJDK project
-(official documentation, release notes, the Maven source code at the release tag, the issue tracker of
-`apache/maven`). "Secondary" covers everything else, including my own experiments.
+Every source used to build `migrate.java`, without exception. All were accessed on **2026-11-13**.
 
-The IDs (S1, S2, ...) are used in the code next to every rule (`source` field of each rule and comments) and in
-`--format json` output.
+Columns: **Type** is *authoritative* (published by the Apache Maven project or the vendor of the
+thing described, or the released artifact itself) or *secondary*. **Informed** names the rule ids
+(see `java migrate.java --list-rules`) or the part of the script.
 
-## Version and release information
+Three kinds of evidence appear:
 
-| ID | Source | Version described | Type | Used for |
-|----|--------|-------------------|------|----------|
-| S1 | Maven release history, <https://maven.apache.org/docs/history.html> | all 3.x / 4.x releases | authoritative | Determining the latest Maven 4 release: **4.0.0-rc-7 (2026-09-24 on the history page)**; there is **no GA 4.0.0 yet**. Java 17 requirement of every 4.0.0 RC. Default of `--maven-version`. |
-| S2 | Maven Central metadata, <https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml> | `<latest>`/`<release>` = 4.0.0-rc-7 | authoritative | Cross-check of S1 (no newer 4.x artifact exists). |
-| S3 | Maven 4.0.0-rc-7 release notes, <https://maven.apache.org/docs/4.0.0-rc-7/release-notes.html> | 4.0.0-rc-7 | authoritative | Upgrade procedure (`mvnup`), rc-7 fixes relevant to rules (parent inference MNG-8708, relativePath mismatch MNG-5146, BOM import fixes, mvnup fixes #12989/#12985/#13013/#12991/#12685, `-Dmaven.maven3Personality` hint, "last RC before GA"). Note: the page states its publication date as 2026-10-21 while S1 lists 2026-09-24 for the release. |
+- **Read**: I opened and read the page or file.
+- **Experiment**: I ran the released software and observed the result.
+- **Cited, not opened**: an identifier (issue number, JEP) that an authoritative source I read
+  refers to. I did not open the page itself; the claim rests on the source that cites it. These
+  are marked, and section 7 lists every claim that could not be verified against an authoritative
+  source.
 
-## Official Maven 4 documentation
+## 1. Which Maven version to target
 
-| ID | Source | Version described | Type | Used for |
-|----|--------|-------------------|------|----------|
-| S4 | What's new in Maven 4, <https://maven.apache.org/whatsnewinmaven4.html> | Maven 4.0.0 (page states content as of Oct 2025+) | authoritative | Feature inventory evaluated in the report: model 4.1.0, consumer vs build POM, `maven.consumer.pom.flatten`, `root` attribute, `${project.rootDirectory}`/`${session.*Directory}`, `<sources>`, parent/version inference, subproject discovery, CI-friendly versions, `bom` packaging, `before:`/`after:`/`all`/`each` phases, deprecation of `pre-*`/`post-*`, condition-based profile activation, optional profiles `-P?`, `--fail-on-severity`, removal of `${pom.*}`, Java 17 requirement, mvnenc, Maven Resolver 2, `-b concurrent`, mvnup, mvnsh, "always lock plugin versions". Rules: model-version, legacy-expressions, phase-aliases, subprojects, subproject-discovery, parent-inference, dependency-inference, flatten-plugin, bom-packaging, root-marker, lock-plugin-versions. |
-| S5 | Migrate to Maven 4 guide, <https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html> | Maven 4.0.0 | authoritative | Required changes: duplicate plugin declarations, removed `executionRootDirectory` / `multiModuleProjectDirectory` properties, pre/post phases, root directory warning and the two ways to fix it, `<subprojects>`, inference, CI-friendly without flatten plugin, `bom` packaging, changed `installAtEnd`/`deployAtEnd` defaults, wrapper/enforcer/CI updates. Rules: duplicate-declarations, legacy-expressions, phase-aliases, root-marker, enforcer-ranges, maven-wrapper, flatten-plugin, bom-packaging. |
-| S6 | Maven Upgrade Tool (mvnup), <https://maven.apache.org/tools/mvnup.html> | Maven 4.0.0-rc-4+ | authoritative | Overall strategy list (model upgrade, inference, compatibility fixes, plugin upgrades); `mvnup` is recommended as a complement in the README. Rules: model-version, inherited-coordinates. |
-| S7 | Password Encryption (Maven 4), <https://maven.apache.org/guides/mini/guide-encryption-4.html> | Maven 4.0.0 | authoritative | `settings-security4.xml`, legacy dispatcher, `mvnenc init/encrypt/diag`; encryption is user-level only (nothing to migrate inside a project). Check: encrypted passwords in project settings files; maven-config rule (`-ep`/`-emp`). |
-| S8 | Maven Wrapper, <https://maven.apache.org/tools/wrapper/> | Wrapper 3.3.4 | authoritative | `distributionUrl`, `distributionSha256Sum` semantics; maven-wrapper rule. The wrapper scripts (3.3.x, `only-script`) read `$scriptDir/.mvn/wrapper/maven-wrapper.properties`, i.e. the properties next to the `mvnw` that is run, so a subproject with its own wrapper uses its own Maven version (read in `mvnw`/`mvnw.cmd` of wrapper 3.3.4, accessed 2026-11-02; found on quarkus-super-heroes, whose CI runs `./mvnw` in each subproject). |
-| S14 | Lifecycle reference, <https://maven.apache.org/ref/4.0.0-rc-7/maven-impl-modules/maven-core/lifecycles.html> | 4.0.0-rc-7 | authoritative | **Not reachable (HTTP 404)**; replaced by the source of `DefaultLifecycleRegistry` (S11f). |
+| # | Source | Type | Describes | Evidence | Informed |
+|---|---|---|---|---|---|
+| 1.1 | https://maven.apache.org/download.cgi | authoritative | Current downloads: 3.10.0, 3.9.16, "Preview Maven 4.0.0-rc-7 ... NOT safe for production use" | Read | Target version; statement that no stable Maven 4 exists |
+| 1.2 | https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml | authoritative | All released versions; latest 4.x is 4.0.0-rc-7 | Read | Target version |
+| 1.3 | https://api.github.com/repos/apache/maven/releases | authoritative | `maven-4.0.0-rc-7` published 2026-09-24, flagged prerelease | Read | Target version |
+| 1.4 | https://maven.apache.org/docs/history.html | authoritative | "Maven 4.0+ (not yet GA)"; 4.0.0-rc-7 released 2026-09-24, requires Java 17 | Read | `TARGET_MAVEN_VERSION`, `MAVEN_MIN_JAVA` |
 
-## Apache Maven issues
+## 2. Official documentation
 
-| ID | Source | Version | Type | Used for |
-|----|--------|---------|------|----------|
-| S9 | apache/maven#12435 "CI-friendly + versionless dependencies", <https://github.com/apache/maven/issues/12435> | fixed before rc-7 | authoritative | Decided **not** to warn about CI-friendly parents with versionless dependencies (fixed in core). |
-| S10 | apache/maven#12434 "property-interpolated module paths", <https://github.com/apache/maven/issues/12434> | fixed (rc-7 also lists #12924) | authoritative | Only an info note for `${...}` in module paths (the script cannot follow them). |
+| # | Source | Type | Describes | Evidence | Informed |
+|---|---|---|---|---|---|
+| 2.1 | https://maven.apache.org/whatsnewinmaven4.html (source: `apache/maven-site`, `content/markdown/whatsnewinmaven4.md`, branch master) | authoritative | Maven 4 up to rc-7 | Read in full | Coverage matrix; `model-version`, `root-attribute`, `subprojects`, `lifecycle-phases`, `source-roots`, `parent-inference`, `dependency-version-inference`, `subprojects-discovery`, `bom-packaging`, `flatten-plugin`, `deprecated-expressions`; Java requirement |
+| 2.2 | https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html (source: `apache/maven-site`, `content/markdown/guides/mini/guide-migration-to-mvn4.md`) | authoritative | Migration guide for Maven 4 RCs | Read in full | `duplicate-plugins`, `lifecycle-phases`, `enforcer-maven-version`, `wrapper-distribution`, `root-attribute`, `subprojects`, `bom-packaging`, `flatten-plugin`, `out-of-scope-pins`; "not used" decisions on `installAtEnd`/`deployAtEnd` and removed directory properties |
+| 2.3 | https://maven.apache.org/tools/mvnup.html (source: `apache/maven-site`, `content/markdown/tools/mvnup.md`) | authoritative | Maven Upgrade Tool usage | Read in full | `mvnup` decision and comparison |
+| 2.4 | https://maven.apache.org/docs/4.0.0-rc-7/release-notes.html | authoritative | 4.0.0-rc-7 | Read | Status of the release; mvnup fixes in rc-7; coverage matrix |
+| 2.5 | https://maven.apache.org/docs/4.0.0-rc-6/release-notes.html | authoritative | 4.0.0-rc-6 | Read | Coverage matrix (consumer POM, resolver transport, `jvm.config`, mvnup strategies) |
+| 2.6 | https://maven.apache.org/docs/4.0.0-rc-5/release-notes.html | authoritative | 4.0.0-rc-5 | Read | Coverage matrix (consumer POM flattening opt-in, repository URL validation #11140, `targetPath`, config files UTF-8) |
+| 2.7 | https://maven.apache.org/docs/4.0.0-rc-4/release-notes.html | authoritative | 4.0.0-rc-4 | Read | Coverage matrix (mvnup introduced, `after:` phases, `jvm.config`, `mergeId`) |
+| 2.8 | https://maven.apache.org/docs/4.0.0-rc-3/release-notes.html | authoritative | 4.0.0-rc-3 | Read | `plugin-upgrades`, `core-extensions` (Nisse), `combine-attributes` (MNG-8513), `maven-config-options` (MNG-8503), `source-roots` (MNG-8395), `repository-url-expressions` (MNG-8465) |
+| 2.9 | https://maven.apache.org/docs/4.0.0-rc-1/release-notes.html, https://maven.apache.org/docs/4.0.0-beta-5/release-notes.html, https://maven.apache.org/docs/4.0.0-beta-3/release-notes.html | authoritative | Older pre-releases | Read | Java 17 requirement; nothing else usable (the pages are short announcements) |
+| 2.10 | Web search for Maven Wrapper and Maven 4 (results from maven.apache.org/wrapper and the wrapper plugin pages) | authoritative pages, seen as search summaries only | Maven Wrapper 3.3.x; "only-script" is the default type since 3.3.0 | Read as summaries | `wrapper-distribution` (background only; the rule rests on experiment 5.6) |
 
-## Maven source code (release tag `maven-4.0.0-rc-7`, commit `6d8f301b38af7399b36b862969d520974944f0b9`)
+## 3. Maven source code, tag `maven-4.0.0-rc-7`
 
-Repository: <https://github.com/apache/maven> (shallow clone of the tag). All entries are authoritative because they
-are the implementation of the target version. Paths are relative to the repository root.
+Downloaded as https://codeload.github.com/apache/maven/tar.gz/refs/tags/maven-4.0.0-rc-7 and read
+locally. All authoritative.
 
-| ID | File(s) | Used for |
-|----|---------|----------|
-| S11a | `impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/mvnup/goals/*Strategy.java` (ModelUpgrade, Inference, CompatibilityFix, DuplicateElement, DeduplicateDependencies, PluginUpgrade, PluginUpgrade/PluginMigration records, ModuleNameFix, NashornCompatibility, EnforcerVersionRange, RepositoryHttpsUpgrade, ResourceFiltering, Source, ToolchainPlugin) | The source of `mvnup`. Plugin minimum versions and reasons (plugin-upgrades), phase mapping (phase-aliases), `combine.*` valid values, `${version}`/`${basedir}` replacements, relativePath fix, HTTPS mappings, Automatic-Module-Name fix, Nashorn 15.7, enforcer range widening, duplicate element/declaration handling. Also showed where mvnup is **too aggressive** (removes profile/plugin dependency versions that core does not infer, removes reactor `dependencyManagement` entries, removes `modelVersion`) - see the report. |
-| S11b | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelBuilder.java` | Exact inference semantics: `transformFileToRaw`/`inferParentVersion`/`inferDependencyVersion` (only top-level `dependencies` and `dependencyManagement`, not profiles or plugin dependencies), parent GAV inference via relativePath (default `..`, also for `${...}` parent versions), subproject discovery (only `pom` packaging, model > 4.0.0, no explicit list), `mismatchRelativePathAndGA` (explicit wrong relativePath = FATAL, default probe = WARNING suggesting `<relativePath/>`), `wrongParentRelativePath` (FATAL), modelVersion inference from namespace. Rules: parent-relative-path, parent-inference, dependency-inference, subproject-discovery, discovery of migrated projects. |
-| S11c | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelValidator.java` | Duplicate dependency/plugin/execution = error; "only specify relativePath or groupId/artifactId in modelVersion 4.1.0" warning; `<modules>` deprecated / both modules+subprojects error; missing plugin version = warning; expressions in 4.1.0 coordinates. Rules: duplicate-declarations, parent-inference, subprojects. |
-| S11d | `impl/maven-impl/src/main/resources/org/apache/maven/model/pom-4.1.0.xml` (super POM) | `project.build.sourceEncoding` and `project.reporting.outputEncoding` default to UTF-8, `project.build.outputTimestamp` default, `resources-filtered`. Rule: encoding-properties; check: filtered binary resources. |
-| S11e | `impl/maven-core/pom.xml` (`lifecycle.*` properties), `impl/maven-core/src/main/java/org/apache/maven/lifecycle/PluginVersions.java` | Default plugin versions bound by 4.0.0-rc-7: clean 3.5.0, compiler 3.16.0, deploy 3.2.0, ear 3.4.0, ejb 3.3.0, install 3.2.0, jar 3.5.1, plugin 3.16.0, rar 3.1.0, resources 3.5.0, site 3.22.0, surefire 3.6.0, war 3.5.1. Rules: plugin-upgrades, lock-plugin-versions. |
-| S11f | `impl/maven-core/src/main/java/org/apache/maven/internal/impl/DefaultLifecycleRegistry.java` | Maven 4 phase tree and aliases (`pre-clean`->`before:clean`, ..., `generate-sources`->`sources`, ...). Rule: phase-aliases (only the deprecated pre/post aliases are rewritten). |
-| S11g | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelInterpolator.java` | `pom.` prefix not accepted for `BUILD_PROJECT` requests; un-prefixed `${version}`/`${basedir}` still resolved; `${project.rootDirectory}` uses `findMandatoryRoot` (fails without a root). The whole model, including plugin `<configuration>`, is interpolated with the project's properties, so an enforcer `<version>${java.version}</version>` is evaluated with the property's value (use for enforcer-ranges added 2026-10-30; confirmed by the spring-petclinic Maven 3 and 4 builds, where `requireJavaVersion ${java.version}` is enforced with the property's value). Rules: legacy-expressions, root-marker, enforcer-ranges (property-based versions). |
-| S11h | `api/maven-api-model/src/main/mdo/maven.mdo` | Fields new in 4.1.0 (`root`, `preserve.model.version`, `subprojects`, `sources`, activation `packaging`/`condition`), fields deprecated or 4.0.0-only (`modules`, project/profile `reports`, plugin `goals`, notifier `address`, `sourceDirectory` & co.). Rule: deprecated-elements; feature evaluation. |
-| S11i | `impl/maven-core/src/main/java/org/apache/maven/internal/transformation/impl/DefaultConsumerPomBuilder.java` | Consumer POM: strips `root`, `modules`, `subprojects`, `relativePath`; fails install/deploy of a `pom` project whose consumer POM cannot be downgraded to 4.0.0 unless flattening or `preserve.model.version`; BOMs always self-contained. Rules: flatten-plugin, bom-packaging; safety argument for subprojects/root. |
-| S11j | `impl/maven-core/src/main/java/org/apache/maven/project/DefaultProjectBuilder.java` | `<sources>` handling: legacy directories that differ from the default fail the build when `<sources>` is used. Reason for **not** migrating `sourceDirectory` to `<sources>`. |
-| S11k | `impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/CommonsCliOptions.java`, `.../mvn/CommonsCliMavenOptions.java`, `.../mvn/MavenParser.java` | Full Maven 4 option set; `-gs`/`-gt` deprecated for removal (use `-is`/`-it`); `.mvn/maven.config` = one argument per line, `#` comments. Rule: maven-config. |
-| S11l | `apache-maven/src/assembly/maven/conf/maven-user.properties`, `maven-system.properties` | `.mvn/maven-user.properties` (and the deprecated `.mvn/maven.properties`) are user properties; project `.mvn/settings.xml`/`extensions.xml`. Rule: flatten-plugin (`maven.consumer.pom.flatten`); user-property resolution. |
-| S11m | `impl/maven-core/src/main/java/org/apache/maven/execution/MavenSession.java` | `getExecutionRootDirectory()` deprecated in favour of `getTopDirectory()`. Rule: legacy-expressions. |
-| S11n | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/profile/*.java`, `DefaultProfileActivationContext.java` | Profile activation in Maven 4: property activation still uses only user/system properties (plus a `packaging` pseudo property), file activation supports `${basedir}`, `${project.basedir}`, `${project.rootDirectory}`; JDK activation semantics. Check: profiles that can never activate on Java 17+. |
-| S11o | `src/mdo/model-version.vm` | Which model fields force a model version (phases are plain strings and do not). Safety argument for consumer POM downgrade. |
-| S11p | `impl/maven-core/src/main/java/org/apache/maven/lifecycle/providers/packaging/BomLifecycleMappingProvider.java`, `impl/maven-core/src/main/java/org/apache/maven/graph/DefaultGraphBuilder.java` | `bom` packaging lifecycle (install/deploy) and its conversion to `pom`. Rule: bom-packaging. |
-| S11q | `apache-maven/src/assembly/maven/bin/mvn` | Launcher still sets `-Dmaven.multiModuleProjectDirectory` (so the replacement is a modernization, not a fix). Rule: legacy-expressions. |
-| S11r | `impl/maven-core/src/main/java/org/apache/maven/lifecycle/internal/builder/BuilderCommon.java`, `impl/maven-core/src/main/java/org/apache/maven/lifecycle/providers/packaging/*LifecycleMappingProvider.java` | The "Version not locked for default bindings plugins" warning and the plugins bound per packaging. Rule: lock-plugin-versions. |
-| S11s | `impl/maven-core/src/main/java/org/apache/maven/project/collector/MultiModuleCollectionStrategy.java`, `impl/maven-impl/src/main/java/org/apache/maven/impl/model/rootlocator/DefaultRootLocator.java` | Root directory detection (`.mvn` or `root="true"`). Rule: root-marker. |
-| S11t | `impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/BaseParser.java` | `.mvn/maven.properties` (and `~/.m2/maven.properties`) are **deprecated**: "Please rename to 'maven-user.properties'. Support for 'maven.properties' will be removed in Maven 4.1.0." Found because a migrated fixture produced this warning with 4.0.0-rc-7. Rules: maven-properties-file, flatten-plugin (writes `.mvn/maven-user.properties`). |
+| # | File (below the repository root) | Informed |
+|---|---|---|
+| 3.1 | `impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/mvnup/goals/package-info.java`, `AbstractUpgradeGoal.java`, `StrategyOrchestrator.java` (priorities), `PomDiscovery.java` | `mvnup` rule list; `core-extensions`; discovery of POMs |
+| 3.2 | `.../mvnup/goals/ModelUpgradeStrategy.java` | `model-version`, `subprojects`, `lifecycle-phases` |
+| 3.3 | `.../mvnup/goals/CompatibilityFixStrategy.java` | `combine-attributes`, `deprecated-expressions`, `repository-url-expressions`, `parent-relative-path`; advisory checks |
+| 3.4 | `.../mvnup/goals/InferenceStrategy.java` | `redundant-child-coordinates`, `parent-inference`, `dependency-version-inference`, `subprojects-discovery`; decision not to remove managed dependencies |
+| 3.5 | `.../mvnup/goals/PluginUpgradeStrategy.java`, `PluginUpgrade.java`, `PluginMigration.java` | `plugin-upgrades`: the table, the shade and Quarkus guards, property handling, overrides for inherited versions |
+| 3.6 | `.../mvnup/goals/DeduplicateDependenciesStrategy.java`, `DuplicateElementStrategy.java` | `duplicate-dependencies`, `duplicate-plugins` |
+| 3.7 | `.../mvnup/goals/EnforcerVersionRangeStrategy.java` | `enforcer-maven-version` |
+| 3.8 | `.../mvnup/goals/RepositoryHttpsUpgradeStrategy.java` | `https-repositories` |
+| 3.9 | `.../mvnup/goals/ResourceFilteringStrategy.java` | `resource-filtering-binaries` |
+| 3.10 | `.../mvnup/goals/NashornCompatibilityStrategy.java` | `antrun-nashorn` |
+| 3.11 | `.../mvnup/goals/ModuleNameFixStrategy.java` | `automatic-module-name` |
+| 3.12 | `.../mvnup/goals/SourceStrategy.java` | `source-roots`; decision not to use `targetVersion` |
+| 3.13 | `.../mvnup/goals/ToolchainPluginStrategy.java`, `impl/maven-impl/src/main/java/org/apache/maven/impl/JdkSourceLevelSupport.java` | `compiler-level` (which JDK supports which source level); decision not to add toolchains |
+| 3.14 | `impl/maven-cli/src/test/java/org/apache/maven/cling/invoker/mvnup/goals/AbstractUpgradeGoalTest.java`, `PluginUpgradeJdkCompatibilityTest.java` (searched, not read in full) | Confirmed the extension handling and the JDK guard of mvnup |
+| 3.15 | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelBuilder.java` | `parent-inference`, `dependency-version-inference`, `subprojects-discovery`, `parent-relative-path`, `repository-url-expressions`, `model-version` (version from namespace) |
+| 3.16 | `impl/maven-impl/src/main/java/org/apache/maven/impl/model/DefaultModelValidator.java` | `stricter-validation`, `duplicate-dependencies`, `duplicate-plugins`, `subprojects` |
+| 3.17 | `impl/maven-core/src/main/java/org/apache/maven/project/DefaultProjectBuilder.java`, `SourceHandlingContext.java` | `source-roots` (how `<sources>` and the legacy elements interact) |
+| 3.18 | `api/maven-api-model/src/main/mdo/maven.mdo` | Model 4.1.0 additions and deprecations; coverage matrix |
+| 3.19 | `impl/maven-cli/src/main/java/org/apache/maven/cling/invoker/CommonsCliOptions.java` | `maven-config-options` (deprecated `-gs`, `-gt`) |
+| 3.20 | `impl/maven-logging/src/main/java/org/apache/maven/slf4j/MavenBaseLogger.java`, `SimpleLoggerConfiguration.java`; `api/maven-api-core/src/main/java/org/apache/maven/api/Constants.java`; location of `Slf4jMavenTransferListener.java` in `impl/maven-cli/.../cling/transfer` and `compat/maven-embedder/.../cli/transfer` | `maven-config-options` (logger property prefix, transfer listener class name) |
+| 3.21 | `compat/maven-model-builder/src/main/java/org/apache/maven/model/root/DefaultRootLocator.java` | `root-attribute`; the DOCTYPE limitation |
+| 3.22 | `impl/maven-core/src/main/java/org/apache/maven/lifecycle/PluginVersions.java` | Where default plugin versions come from |
 
-## OpenJDK
+## 4. Released artifacts inspected
 
-| ID | Source | Version | Type | Used for |
-|----|--------|---------|------|----------|
-| S15 | JEP 330 Launch Single-File Source-Code Programs, <https://openjdk.org/jeps/330> | JDK 11 | authoritative | Language decision: `java migrate_v1.java` works on every JDK >= 11 (in-memory compilation, needs `jdk.compiler`). |
-| S16 | JEP 458 Launch Multi-File Source-Code Programs, <https://openjdk.org/jeps/458> | JDK 22 | authoritative | Language decision: multi-file launch is not available on Java 17, therefore `migrate_v2.java` compiles `v2/src/main/java` in memory itself via `javax.tools`. |
+All authoritative (the artifacts themselves).
 
-| S17 | JEP 400 UTF-8 by Default, <https://openjdk.org/jeps/400> (accessed 2026-10-29) | JDK 18 | authoritative | Why all shipped sources are pure ASCII: before JDK 18, javac (and the source launcher) read sources in the platform charset. Found as a real failure on Temurin 17 (S12). |
+| # | Artifact | Inspected | Informed |
+|---|---|---|---|
+| 4.1 | `apache-maven-4.0.0-rc-7-bin.zip` and `-bin.tar.gz` from Maven Central | SHA-256 computed (the published `.sha512` of the zip was compared and matched) | `TARGET_DISTRIBUTION_SHA256`, `wrapper-distribution` |
+| 4.2 | `maven-core-4.0.0-rc-7.jar`, entry `org/apache/maven/lifecycle/plugin-versions.properties` | Read | `MAVEN_DEFAULT_PLUGIN_VERSIONS` |
+| 4.3 | `mvn --help` of 3.9.16 and 4.0.0-rc-7 | Option lists compared | `maven-config-options` |
+| 4.4 | Plugin jars from Maven Central: maven-compiler-plugin 3.11.0, exec-maven-plugin 3.5.0, maven-enforcer-plugin 3.5.0, flatten-maven-plugin 1.2.7, maven-shade-plugin 3.5.0, maven-remote-resources-plugin 3.0.0, maven-surefire-plugin / maven-failsafe-plugin / maven-surefire-report-plugin 3.5.2, scala-maven-plugin 4.9.5, maven-resources-plugin 3.3.1, maven-jar-plugin 3.4.1, maven-install-plugin 3.1.4, maven-deploy-plugin 3.1.4, maven-clean-plugin 3.5.0, jaxb2-maven-plugin 3.2.0, quarkus-maven-plugin 3.26.0 (both group ids), gmavenplus-plugin 4.2.0, maven-war-plugin 3.4.0, maven-ear-plugin 3.4.0, maven-bundle-plugin 5.1.1, bnd-maven-plugin 5.1.0, maven-checkstyle-plugin 3.6.0, maven-toolchains-plugin 3.2.0, extra-enforcer-rules 1.4, nashorn-core 15.7 | `META-INF/maven/plugin.xml` (`requiredJavaVersion`, `requiredMavenVersion`) and class file version | Java column of `PluginFixes`; `antrun-nashorn` |
+| 4.5 | https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-wrapper-plugin/maven-metadata.xml and https://api.github.com/repos/apache/maven-wrapper/releases | Version lists | `wrapper-distribution` |
 
-## Development tooling and real-world POMs (secondary)
+## 5. Experiments
 
-| ID | Source | Used for |
-|----|--------|----------|
-| S18 | Maven Central `maven-metadata.xml` of `org.junit:junit-bom` (6.1.3), `com.google.errorprone:error_prone_core` (2.51.0), `com.uber.nullaway:nullaway` (0.14.2), `com.puppycrawl.tools:checkstyle` (14.3.0), `maven-checkstyle-plugin` (3.6.0), `com.diffplug.spotless:spotless-maven-plugin` (3.10.4), `com.palantir.javaformat:palantir-java-format` (2.102.0), accessed 2026-10-22 | Versions in `v2/pom.xml` (development build only). |
-| S19 | Eclipse Temurin JDK 17.0.20.1 via <https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse>, accessed 2026-10-22 | Running both versions and the fixture runner on Java 17 (validation of the Java 17 baseline). |
-| S20 | `org.apache:apache:33` and `org.springframework.boot:spring-boot-starter-parent:3.3.5` POMs (Maven Central, read from the local repository after the fixture builds), accessed 2026-10-22 | Real-world external parents in the `external-parents` fixture; showed that Apache parent 33 sets `maven.compiler.target=7` and maps `maven.compiler.release` from it in a JDK 9+ profile (fixture adapted, and the "external parent may configure the compiler differently" note). Spring Boot's parent defines `<java.version>17</java.version>` and `<maven.compiler.release>${java.version}</maven.compiler.release>` (verified in the 3.3.5 POM), which is why the java-release rule raises or adds `java.version` in Spring Boot families. |
-| S21 | spring-io/nohttp: built-in allowlist `nohttp/src/main/resources/io/spring/nohttp/allowlist.txt` (<https://github.com/spring-io/nohttp>, `main` and the 0.0.11 jar from Maven Central; contains `^http://maven\.apache\.org/POM/4\.0\.0.*`, no 4.1.0 entry), `NoHttpCheck.java` (`allowlist`/`allowlistFileName` properties are **added** to the default allowlist via `RegexHttpMatcher.addHttpAllow`), Maven Central `io/spring/nohttp/nohttp-checkstyle/maven-metadata.xml` (latest = release = 0.0.11, lastUpdated 2023-01-10); maven-checkstyle-plugin `check` goal, `configLocation` ("Potential values are a filesystem path, a URL, or a classpath resource. [...] resolved as resource, URL, then file", default `sun_checks.xml`), <https://maven.apache.org/plugins/maven-checkstyle-plugin/check-mojo.html>; that a relative file path is found relative to the project directory is not stated there and was observed in the spring-petclinic build (`src/checkstyle/nohttp-checkstyle.xml`); accessed 2026-10-30 | Rule nohttp-allowlist. Found by migrating spring-petclinic: Maven 4.0.0-rc-7 `verify` failed with `NoHttp: http:// URLs are not allowed but got 'http://maven.apache.org/POM/4.1.0'`. |
+Run on Windows 11 with Apache Maven 3.9.16 and 4.0.0-rc-7 (binary distributions from Maven Central),
+OpenJDK 25 and Eclipse Temurin 17.0.21. The projects were written for the purpose; no third-party
+project was used. Authoritative in the sense that the released software was observed directly.
 
-## Experiments and validation (secondary, reproducible)
+| # | Experiment | Result | Informed |
+|---|---|---|---|
+| 5.1 | One POM with duplicate dependencies, a duplicate plugin, `combine.children="override"`, `combine.self="append"`, repository id `local`; `validate` with both versions | Maven 3: warnings. Maven 4: each is a build error | `duplicate-dependencies`, `duplicate-plugins`, `combine-attributes`, `stricter-validation` |
+| 5.2 | `help:effective-pom` of the same POM with `${pom.version}`, `${version}`, `${artifactId}`, `${groupId}`, `${executionRootDirectory}`, `${maven.multiModuleProjectDirectory}` | Maven 4 leaves `${pom.*}` uninterpolated; the bare forms still resolve; `${executionRootDirectory}` resolves in neither version | `deprecated-expressions`; "not applicable" entry for removed directory properties |
+| 5.3 | Wrong explicit `relativePath` | Fatal in Maven 4 (and, without the parent in the local repository, in Maven 3) | `parent-relative-path` |
+| 5.4 | `mvnup apply --all` (4.0.0-rc-7) on a four-module sample, then `mvn package` with Maven 4 | `maven.compiler.release=11` was moved to `<targetVersion>` in the parent POM and the modules were compiled with `-source 8` (class file version 52); the managed dependencies of the BOM module were removed, leaving it empty; closing tags lost their indentation | `mvnup` decision; "not used": `targetVersion`, removal of managed dependencies |
+| 5.5 | Hand-written 4.1.0 project: `root="true"` without `.mvn`, `<parent/>`, dependencies and managed dependencies without version, no `<subprojects>` list, `bom` packaging, `<sources>` in parent and child, `before:integration-test`; `mvn install` and `help:effective-pom` with Maven 4 | No root warning; inference and discovery work (only direct subdirectories are discovered); consumer POMs contain concrete versions; the BOM is installed with packaging `pom` and no parent; `<sources>` of parent and child are merged; a resource in `<sources>` disables the default `src/main/resources`; `--release 11` from `maven.compiler.release` is honoured | `root-attribute`, `parent-inference`, `dependency-version-inference`, `subprojects-discovery`, `bom-packaging`, `source-roots`, `lifecycle-phases` |
+| 5.6 | Wrappers generated with io.takari:maven 0.7.7 (wrapper 0.5.6) and maven-wrapper-plugin 3.1.0, 3.2.0 (only-script), 3.3.4 (bin), 3.3.4 (only-script); `distributionUrl` set to 4.0.0-rc-7; `mvnw.cmd -v`, and `validate` with the two oldest | All start Maven 4.0.0-rc-7 | `wrapper-distribution` (scripts are not replaced) |
+| 5.7 | Maven 4 `clean install` with pinned clean 2.5 / resources 2.6 / compiler 3.1 / surefire 2.12.4 / jar 2.4 / install 2.4, and two newer generations | BUILD SUCCESS in all three | `FixTrigger.PRE_RELEASE_ONLY` for clean, resources, jar, install, deploy; compiler only with Error Prone |
+| 5.8 | Maven 4 `verify` with enforcer 1.4.1 / 3.0.0 / 3.4.1, surefire 2.12.4 / 2.22.2 / 3.2.5 running a JUnit 4 test, shade 2.4.3 / 3.2.4 / 3.4.1 | enforcer 1.4.1 fails ("An API incompatibility was encountered"); the others passed this simple build | Confirms that old enforcer versions fail; shows that mvnup's minimums for surefire and shade are not reproduced by a trivial build (see REPORT.md, plugin choices) |
+| 5.9 | Temurin 17.0.21 started with `-XX:MaxPermSize`, `-XX:PermSize`, `-XX:+UseConcMarkSweepGC`, `-XX:+CMSClassUnloadingEnabled`, `-XX:+UseParNewGC`, `-XX:+AggressiveOpts`, `-Djava.endorsed.dirs`, `--illegal-access=permit`, `-Xverify:none`, `-XX:+UseBiasedLocking` | The first seven abort JVM start-up; the last three only warn | `removed-jvm-options` (only the aborting options are removed) |
+| 5.10 | `--verify` of the script on its fixtures (Maven 3.9.16 before, 4.0.0-rc-7 after) | No dependency difference after removing duplicate dependencies; Maven 4 itself changes default plugin versions, drops super POM plugin management and the `central` repository from the effective POM, adds three `project.*` properties, and resolves `${basedir}` in an inherited repository URL against the declaring POM | `EffectivePoms.explainedByMaven`; confirmation of `duplicate-dependencies`; coverage matrix |
+| 5.11 | JDK 17 DOM parse plus identity transform, and Python 3.14 `xml.etree.ElementTree`, on a POM with ISO-8859-1, CRLF, tabs, single quotes, DOCTYPE, comments, CDATA | Neither reproduces the file | Language decision in README.md |
+| 5.12 | Maven 4 `validate` on a POM with `root="true"` and a DOCTYPE | Root directory warning despite the attribute | Known limitation in README.md |
+| 5.13 | Maven 4 `validate` on a 4.1.0 POM without namespace | "Invalid namespace '' for model version 4.1.0" | `model-version` (adds the namespace) |
 
-| ID | What | Used for |
-|----|------|----------|
-| S12 | Apache Maven **3.9.16** and **4.0.0-rc-7** binary distributions from Maven Central (`apache-maven-<v>-bin.zip`), run on OpenJDK 25 / Windows 11 | (a) `.mvn/maven.config` is one argument per line in both versions; (b) `-cpu`, `-npu`, `-npr`, `-emp`, `-ep` are accepted by 3.9.16 and rejected by 4.0.0-rc-7, `-gs`/`-gt` are deprecated, `-llr` is already rejected by 3.9.1+; (c) Maven 3.9.16 already rejects duplicated scalar POM tags and maven-jar-plugin >= 3.1.x already rejects invalid `Automatic-Module-Name`s; (d) every buildable fixture builds with 3.9.16 before and with 4.0.0-rc-7 after migration (see `tests/`); (e) Maven 3.9.16 refuses a migrated POM: `[FATAL] 'modelVersion' of '4.1.0' is newer than the versions supported by this version of Maven: [4.0.0]` (2026-11-02, `subproject-wrappers` fixture), so every wrapper that builds a migrated POM must point at Maven 4 (maven-wrapper rule). |
-| S13 | Round-trip of a POM through the JDK DOM + `Transformer` and through Python's `xml.etree.ElementTree` (scratch experiment, reproduced in the report) | Language decision: both rewrite or drop formatting/comments, so a custom lossless tokenizer is used. mvnup itself uses the third-party lossless library DomTrip (`eu.maveniverse.maven.domtrip`, seen in `impl/maven-cli/pom.xml`, S11a). |
+## 6. Identifiers cited by the sources above, not opened
 
-## Claims that could not be verified against an authoritative source
+These appear in rule descriptions so that a reader can follow them up. Each claim attached to them
+comes from the authoritative source named in the last column, not from the page itself.
 
-* **`installAtEnd`/`deployAtEnd` now default to `true`** (S5). No such default exists in Maven core at rc-7 (S11
-  searched); it is presumably a default of the Maven 4 versions of the install/deploy plugins. The script therefore
-  does **not** remove explicit `installAtEnd`/`deployAtEnd` settings.
-* **Maven 3 used last-wins for duplicate dependencies.** Stated by mvnup's `DeduplicateDependenciesStrategy` javadoc
-  (S11a), which itself says the resolver uses first-wins for same-depth conflicts. The script follows mvnup (keeps
-  the last declaration) and always emits a warning when the duplicates differ.
-* **Maven 4 decodes filtered resources strictly as UTF-8** (mvnup `ResourceFilteringStrategy` javadoc, S11a). Not
-  verified in core; the script only warns (with the concrete non-UTF-8 files it found).
-* **Old plugin versions fail with Maven 4** (minimum versions table). Taken from mvnup (S11a); each version was not
-  re-tested individually. The fixtures exercise compiler, surefire, jar, enforcer, antrun, install, deploy, clean,
-  resources and flatten with Maven 4.0.0-rc-7.
-* **`maven-checkstyle-plugin` 3.6.0 needs Java 21** (mvnup `minJdk`, S11a); not verified.
+| Identifier | Used for | Claim taken from |
+|---|---|---|
+| MNG-8513 (stricter XML combination modes) | `combine-attributes` | 2.8, 3.3, 5.1 |
+| MNG-8465 (`${project.rootDirectory}` in repository URLs), GitHub #11140 | `repository-url-expressions` | 2.8, 2.6, 3.15 |
+| MNG-8503 (`maven.logger.*`) | `maven-config-options` | 2.8, 3.20 |
+| MNG-8395 (`<source>` element) | `source-roots` | 2.8, 3.17 |
+| MNG-624 (automatic parent versioning) | `parent-inference` | 2.1 |
+| MNG-5146 (relativePath mismatch check) | `parent-relative-path` | 2.4, 3.15 |
+| MSHARED-773, GitHub apache/maven #12984 | `automatic-module-name` | 3.11 |
+| GitHub apache/maven #12455 | `resource-filtering-binaries` | 3.9 |
+| GitHub apache/maven #12988, JEP 372 (Nashorn removal) | `antrun-nashorn` | 3.10 |
+| GitHub apache/maven #12530 | duplicate elements | 3.6 |
+| FELIX-6259 | `plugin-upgrades` (bundle and bnd plugins) | 3.5 |
+| JEP 182 (retiring javac source and target options) | `compiler-level` | 3.13 |
+| Maven 3.8.1 release notes (HTTP blocker) | `https-repositories` | 3.8 |
+| https://maven.apache.org/enforcer/enforcer-rules/requireMavenVersion.html and `requireJavaVersion.html` | Enforcer rules | 2.2 (linked there) |
+| https://github.com/maveniverse/nisse | `core-extensions` | 2.8, 3.1 |
+
+## 7. Claims that could not be verified against an authoritative source
+
+| Claim | Status |
+|---|---|
+| Maven 3 keeps the *last* of several duplicate dependencies, at the position of the first (`DefaultModelNormalizer`, maven-3.9.x branch) | From my knowledge of the Maven 3 source; the file was not opened in this session. Supported by experiment 5.10: the effective POM of Maven 3 before and of Maven 4 after the fix show no dependency difference. |
+| The Develocity / Gradle Enterprise extension cannot be loaded by Maven 4 | Taken from mvnup's source comment (3.1). Not checked against the vendor's documentation, and not reproduced. The rule follows mvnup; the removal is written to the change log. |
+| os-maven-plugin does not work as a Maven 4 core extension and Nisse 0.4.4 with `-Dnisse.compat.osDetector` is a drop-in replacement | From the rc-3 release notes (2.8) and mvnup (3.1). Not reproduced; the Nisse jar could not be inspected for its Java requirement. |
+| Maven 4 decodes filtered resources strictly and fails on binary files | From mvnup's source comment (3.9, citing #12455). Not reproduced. |
+| Versions below mvnup's minimums of exec, flatten, shade, remote-resources, surefire, failsafe, surefire-report, checkstyle, war, ear, bundle, bnd, scala, gmavenplus, jaxb2 and Quarkus plugins fail with Maven 4 or JDK 17 | From mvnup's table (3.5). Only enforcer was reproduced (5.8). Surefire and shade below the minimum passed a trivial build, so their failure is feature dependent. |
+| `flattenMode` `resolveCiFriendliesOnly` of flatten-maven-plugin only resolves CI-friendly versions and keeps the rest of the POM | From my knowledge of the plugin; its documentation was not opened in this session. The rule only acts on exactly this mode. |
+| JEP 363 (CMS removal) and JEP 122 (PermGen removal) as the origin of the removed JVM options | JEP numbers from memory. The behaviour itself is verified (5.9). |
+| The retirement schedule of javac source levels (5 dropped in JDK 9, 6 in JDK 12, 7 in JDK 20) | Taken from `JdkSourceLevelSupport` in the Maven source (3.13); the JEP itself was not opened. |
+
+## 8. Development tools (not sources of migration rules)
+
+| Tool | Version | From |
+|---|---|---|
+| Eclipse Temurin JDK | 17.0.21+9 | https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse |
+| google-java-format | 2.0.0 | https://github.com/google/google-java-format/releases/tag/v2.0.0 |
+| Checkstyle and `google_checks.xml` | 14.4.0 | https://github.com/checkstyle/checkstyle/releases/tag/checkstyle-14.4.0 |
+
+## 9. Repositories and example projects
+
+No third-party or real-world project was examined or used for validation. Apart from the Maven
+source tree itself (section 3), all test projects were written for this task and are not part of
+the deliverables.

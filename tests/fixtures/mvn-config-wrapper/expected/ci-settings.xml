@@ -1,9 +1,0 @@
-<settings>
-  <servers>
-    <server>
-      <id>releases</id>
-      <username>deployer</username>
-      <password>{COQLCE6DU6GtcS5P=}</password>
-    </server>
-  </servers>
-</settings>
