@@ -1,207 +1,143 @@
-# migrate.java: Maven 3 to Maven 4 migration script
+# migrate.java — Maven 3 → Maven 4 project migration
 
-`migrate.java` migrates a Maven 3 project to **Maven 4.0.0-rc-7**. It runs unattended and is reusable for any project.
-It works in two steps:
+`migrate.java` migrates any Maven 3 project (single- or multi-module, with or without `.mvn/`) to
+**Apache Maven 4.0.0-rc-7** with **POM model 4.1.0**. It applies every change Maven 4 requires and every
+optional Maven 4 feature that has a counterpart in the project, edits POMs without destroying formatting or
+comments, and writes a `REPORT.md` that lists each change with its reason and source.
 
-1. **Apply** every Maven 4 change that fits the project. That covers the wrapper, `.mvn` configuration, model 4.1.0 and
-   the features built on it, plus removing what Maven 4 makes unnecessary.
-2. **Fix** every problem those changes cause. The project is built with Maven 4 in scratch copies, and each problem
-   is fixed with the smallest change that works. Every attempt is recorded.
+## Target version
 
-> **Target version: 4.0.0-rc-7 is a release candidate.** On the day the script was written (2026-11-18), no stable
-> (GA) Maven 4 had been released. 4.0.0-rc-7 (2026-09-24) is the newest Maven 4 release
-> ([download page](https://maven.apache.org/download.cgi), [history](https://maven.apache.org/docs/history.html)).
-> The target is a single constant (`Target.MAVEN_VERSION`), printed in every run. To retarget the script to the GA
-> release, update the `Target` and `Knowledge` sections and check the rules against the GA release notes
-> (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#retargeting)).
+| | |
+|---|---|
+| Maven | **4.0.0-rc-7** — the newest Maven 4 release on Maven Central. No 4.0.0 GA exists yet (checked 2026-11-20 against `org/apache/maven/apache-maven/maven-metadata.xml`); the release notes call rc-7 "the last before the Maven 4.0.0 GA release". |
+| POM model | 4.1.0 (`http://maven.apache.org/POM/4.1.0`) |
+| Maven-4 plugins used | `maven-compiler-plugin` 4.0.0-beta-5, `maven-install-plugin`/`maven-deploy-plugin` 4.0.0-beta-3 |
 
-Other documents:
-- [REPORT.md](REPORT.md): what is migrated and why, including the coverage matrix, mvnup comparison and plugin choices.
-- [SOURCES.md](SOURCES.md): every source used.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): design, and how to add a rule.
-- [AGENTS.md](AGENTS.md): guide for maintainers, human or AI.
+All versions live in section 1 (`Target`) of `migrate.java`; retargeting (e.g. to 4.0.0 GA) means editing that
+section and re-checking the rules listed in `SOURCES.md` → *Experiments*.
 
 ## Prerequisites
 
-| What | Why | Required? |
-|------|-----|-----------|
-| JDK 17 or newer (`java` on the PATH) | runs the script; Maven 4 itself needs Java 17 | yes |
-| Network access to the project's repositories | wrapper and Maven 4 download, plugin version lookup, trial builds | for trial builds |
-| Maven 3 (`mvn` on the PATH, or `--maven3`) | baseline build of the unmodified project, so the script knows which problems already existed | recommended; without it, the cause of each problem is reported as *unverified* |
-| Git | refusal to run on a dirty working tree | optional; without a Git working tree there is nothing to check |
-
-Nothing has to be installed or compiled. The script is a single Java source file started by the JDK's source launcher
-([JEP 330](https://openjdk.org/jeps/330)) and uses only the JDK.
+- A JDK **17 or newer** (Maven 4 itself requires Java 17). Nothing else: no Maven, no internet access, no
+  libraries. The script was developed and verified with OpenJDK 17.0.2.
+- To *build* the migrated project you need Maven 4.0.0-rc-7 (or the Maven Wrapper, which the script points to
+  rc-7).
 
 ## Usage
 
 ```
-java migrate.java [options] [project-dir]
+java migrate.java [options] <project-dir>
 ```
 
-`project-dir` defaults to the current directory. Examples:
+| Option | Effect |
+|---|---|
+| `--dry-run` | Run every rule but write nothing; the complete report is printed to stdout. |
+| `--quiet` | Do not print the one-line summary after a successful run. |
+| `--help`, `-h` | Print usage. |
+| `--version` | Print the target Maven version. |
 
-```sh
-java migrate.java --dry-run ~/src/my-project            # show what would change, as unified diffs
-java migrate.java ~/src/my-project                      # migrate
-java migrate.java --format json my-project > result.json
-java migrate.java --verify --goals "verify" --build-args "-DskipITs" my-project
-java migrate.java --no-build my-project                 # content rules only, no trial builds
+`<project-dir>` must contain a `pom.xml`. The script discovers the build from there: `<modules>`/`<subprojects>`
+(including those declared in profiles), automatically discovered subprojects (4.1.0 POMs), and parent POMs
+inside the directory reached via `relativePath`. POMs not part of the build (for example `src/it/**` invoker
+projects or archetype resources) are not touched.
+
+Exit codes: `0` success (also when nothing had to change), `1` usage error, `2` migration error — in that case
+**no file was modified**.
+
+Typical workflow:
+
+```
+java migrate.java --dry-run path/to/project   # review the plan
+java migrate.java path/to/project             # apply; read path/to/project/REPORT.md
+cd path/to/project && mvn verify              # with Maven 4.0.0-rc-7
 ```
 
-| Option | Meaning |
-|--------|---------|
-| `--dry-run` | Do everything, including the trial builds, but write nothing to the project. Shows a unified diff of every planned change. |
-| `--force` | Run even when the Git working tree has uncommitted changes. Without it the script refuses, so the migration can always be reviewed and reverted with Git. |
-| `--format text\|json` | Format of the summary on stdout (default `text`). JSON has a stable schema (`schemaVersion` 1). |
-| `--verify` | After migrating, compare the effective POMs from before (Maven 3) and after (Maven 4) semantically. Each difference is classified as *expected* (caused by a recorded change) or *warning*. |
-| `--maven3 <cmd>` | Maven 3 command for the baseline and `--verify` (default: `mvn` on the PATH). |
-| `--maven4 <cmd>` | Maven 4 command for `--verify` (default: the migrated project's `./mvnw`). |
-| `--goals "<goals>"` | Goals of the baseline and trial builds (default `verify`). `install` and `deploy` are rejected: trial builds never install or deploy. |
-| `--build-args "<args>"` | Extra arguments for baseline and trial builds, e.g. `"-DskipTests"` or `"-Pci"`. |
-| `--jdk <path>` | A JDK installation to consider for trial builds; repeatable. JDKs are also found through `JAVA_HOME`, the PATH and `~/.m2/toolchains.xml`. |
-| `--timeout <seconds>` | Timeout per build (default 3600). A timeout counts as a failed attempt. |
-| `--no-build` | Run no builds. Only the content rules are applied, and the summary says that the result was not built. |
-| `--settings <file>` | `settings.xml` with mirrors, credentials and proxies, read only (default `~/.m2/settings.xml`). |
-| `--log-dir <dir>` | Directory for build logs (default `<system temp>/maven4-migrate-logs/<timestamp>`). |
-| `--help` | Print the help text. |
+Running the script again on a migrated project changes nothing (it prints "Nothing to migrate" and leaves the
+existing `REPORT.md` untouched).
 
-**Exit codes:** `0` means migrated without unresolved issues. `1` means migrated, but unresolved issues remain (listed
-in the summary). `2` means a usage error or a fatal error, in which case nothing was written.
+## What it changes
 
-### What the script writes
+41 rules run in a fixed order (see the registry in `migrate.java`, section 3). In short:
 
-- **Inside the project:** every `pom.xml` of the reactor, `.mvn/**`, `mvnw` and `mvnw.cmd`. Other files are changed
-  only to fix a migration problem, each with the smallest change that does not alter what the artifact does or what a
-  test checks; examples are a CI workflow that would run Maven 3, or a Java version in a Dockerfile. All files are
-  written once, at the end. Each file is written atomically through a temporary file in the same directory followed by
-  a rename. Encoding, BOM, line endings, indentation and untouched text are preserved byte for byte.
-- **Outside the project:** only scratch copies of the project in the system temp directory, the build logs, and
-  Maven's own normal use of `~/.m2` during trial builds and `--verify` (local repository and wrapper downloads).
-  `settings.xml`, `toolchains.xml` and parent POMs outside the project are only read, never written.
+- **`.mvn` configuration:** Maven Wrapper → rc-7 (URL and checksum); `.mvn/maven.config` options removed or renamed
+  in Maven 4 (`--debug`→`--verbose`, `-gs`→`-is`, `-gt`→`-it`, `-cpu`/`-npu`/`-up`/`-npr`/`-llr` dropped); `-D`
+  user properties → `.mvn/maven-user.properties`; deprecated `.mvn/maven.properties` merged into it;
+  incompatible core extensions (os-maven-plugin → Nisse, Develocity removed).
+- **Maven 4 compatibility fixes:** duplicate elements/dependencies/plugins, invalid `combine.*` attributes,
+  `${pom.*}`/`${version}`/`${session.executionRootDirectory}`/`${maven.multiModuleProjectDirectory}`,
+  root-directory plugin workarounds → `${project.rootDirectory}`, wrong parent `relativePath`, `http://`
+  repositories, `pre-*`/`post-*` phases → `before:`/`after:`, enforcer ranges excluding Maven 4, deprecated model
+  elements, binary files in filtered resources, invalid `Automatic-Module-Name`, Nashorn for antrun JavaScript.
+- **Plugins:** minimum Maven 4 compatible versions (mvnup table), Maven 4 compiler/install/deploy plugins,
+  locked default lifecycle plugin versions, toolchains for retired Java levels, compiler 4 parameter changes,
+  `annotationProcessorPaths` → `processor` dependencies, `installAtEnd`/`deployAtEnd=true` removed,
+  flatten-maven-plugin removed where it only resolved CI-friendly versions.
+- **Model 4.1.0 features:** model version/namespace, `root="true"`, `<subprojects>`, Java release →
+  `<sources><source><targetVersion>`, source/test/script directories and resources → `<sources>`, `bom`
+  packaging, `<activation><packaging>`, parent/groupId/version/dependency inference, removal of redundant
+  managed dependencies and subproject lists, inferred `modelVersion`.
+- **Advisories** (report only): constructs that need a human decision (system scope, LATEST/RELEASE, BOM imported
+  from the same build, property expressions in subproject paths, …).
 
-### Reading the summary
+## Output
 
-The summary (text or JSON) contains:
-- the target Maven version;
-- the **minimum build JDK**, with the reason for each requirement;
-- the JDK used for trial builds;
-- every **change**: rule id, file, what changed, why, source, and the build that confirmed it;
-- every **unresolved issue**: what is broken, which changes caused it, every attempt and its result, and the
-  consequence;
-- the problems that were fixed;
-- **pre-existing problems**: ones that the Maven 3 baseline shows too, which the script does not touch;
-- optional suggestions;
-- the `--verify` result;
-- the files written (or that would be written);
-- the location of every build log.
-
-Running the script a second time on a migrated project makes no changes. The script is idempotent.
-
-## How it works (short)
-
-1. **Load** the reactor POMs, `.mvn/**` and the wrapper scripts into an immutable in-memory state. XML is held by a
-   lossless parser that keeps the exact source text and edits by splicing text.
-2. **Baseline:** build the unmodified project once with Maven 3 in a scratch copy.
-3. **Apply** the 30 migration rules until none finds anything more to do (a fixpoint).
-4. **Fix loop:**
-   - Build the migrated state with Maven 4 through its wrapper, in scratch copies, with goals up to `verify`.
-   - Turn the log into problems and separate the pre-existing ones out.
-   - Ask the seven fix rules for candidates, such as plugin versions from `maven-metadata.xml` (lowest first), extension
-     versions, or resource or manifest fixes.
-   - Try at most 5 candidates per problem. Independent problems are fixed in the same trial build, and failed attempts
-     are reverted.
-   - Build results are cached by content hash. After the first build that resolved everything, builds run offline.
-5. **Write** each file once, atomically. **Report.**
-
-Details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Java versions
-
-- **Minimum build JDK** = max(17, Maven 4.0.0-rc-7's requirement of 17, the `requiredJavaVersion` of every plugin and
-  extension the migrated project uses). Plugin requirements come from the plugin descriptors.
-- Where the project already declares a build JDK (enforcer `requireJavaVersion`), the minimum is written there.
-  Otherwise it is only reported in the summary.
-- The **compilation target** (`release`/`source`/`target`) is left unchanged unless the minimum build JDK can no longer
-  compile for it. JDK 21+ cannot target 7 or lower, and JDK 17 cannot target 6 or lower. In that case it is raised to
-  the lowest level that works, and the change is reported.
-- If no JDK at or above the minimum is installed, the trial builds cannot run. The script then applies the content
-  rules, reports the missing JDK, and exits with 1.
+- Modified files, written atomically (staged next to the target, then moved), only inside `<project-dir>`.
+- `<project-dir>/REPORT.md`: summary per rule, every change per file (rule, what, why, source), advisories that
+  need manual follow-up, and the rules that found nothing to change. In `--dry-run` the same report goes to
+  stdout.
 
 ## Language decision
 
-The specification allowed any language, but assumed only a standard OS plus JDK 17. The criteria were:
+**Java 17, as a single-file source program** (`java migrate.java`, JEP 330).
 
-- runs with nothing but that, on Linux, macOS and Windows;
-- edits XML without losing formatting;
-- has a real type system and strict tooling for maintainability;
-- handles HTTP, ZIP, processes and parallelism;
-- is the language Maven maintainers read.
-
-| Candidate | Runs with only OS + JDK 17 | Lossless XML editing | Types and static analysis | HTTP, ZIP, processes, parallelism | Verdict |
-|-----------|-------------------------|----------------------|---------------------------|------------------------------------|---------|
-| **Java 17 single-file program** (`java migrate.java`) | **yes**: the JDK's source launcher (JEP 330) compiles and runs it in one step | own small parser (the JDK's DOM/StAX/SAX lose formatting: attribute quotes and order, whitespace in tags, entities, the XML declaration) | **strong**: javac `-Xlint:all -Werror`, Error Prone, Checkstyle, PMD | `java.net.http`, `java.util.zip`, `ProcessBuilder`, `java.util.concurrent` | **chosen** |
-| POSIX shell (sh/bash) + `mvnw.cmd` twin | no on Windows (no sh), and two implementations to maintain | sed/awk on XML is unreliable | none worth the name (shellcheck) | curl/unzip may be missing | rejected |
-| Python 3 | no: not part of a standard Windows install, and the version varies on macOS/Linux | `xml.etree`/`minidom` lose formatting as well | optional (mypy) | yes | rejected (extra runtime) |
-| Node.js / TypeScript | no: extra runtime, and TS needs a compile step and `npm install` | needs npm packages | strong (TS) | yes | rejected (extra runtime) |
-| Kotlin script / Groovy / JBang | no: needs kotlinc, Groovy or JBang on top of the JDK | Groovy's XmlSlurper loses formatting | Kotlin strong, Groovy weak | yes | rejected (extra installation) |
-| PowerShell | not on standard Linux/macOS | `[xml]` loses formatting | weak | yes | rejected |
-| Java multi-file / jar with Maven build | needs a build or a binary in the repository | | strong | yes | rejected: not a single reusable `migrate.*` |
-
-Java is also the language of Maven and its maintainers. Maven 4 itself uses the same technique: its `bin/mvn` runs
-`JvmConfigParser.java` through the source launcher. The cost of the choice is a large single file of about 13,000
-lines. It is kept navigable by `SECTION:` markers, one class per rule and a single registry
-([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
-
-## mvnup decision
-
-Maven 4 ships `mvnup`, its own upgrade tool. The specification allowed three options: (a) delegate to mvnup,
-(b) reimplement its rules, or (c) combine the two. **This script reimplements mvnup's rules (option b)**, based on
-mvnup's rc-7 source code (all 30 classes were read; see SOURCES.md #13). The reasons:
-
-1. **mvnup damages formatting.** It rewrites the whole POM through its DOM library. On a sample project
-   `mvnup apply --all` produced `<parent>\n</parent>` and dropped comments, while the specification requires edits that
-   preserve formatting.
-2. **It cannot plan.** mvnup writes in place, file by file, and not atomically. The script needs the result in memory
-   for `--dry-run` diffs, for scratch-copy trial builds, and for a single atomic write at the end.
-3. **It misses and breaks things the specification requires.** It does not rewrite `${pom.version}`, which rc-7 leaves
-   uninterpolated without a warning. It does not add `root="true"` although its Javadoc claims to. It does not rewrite
-   `${maven.multiModuleProjectDirectory}`. It moves the compiler level into `<sources><targetVersion>`, which
-   maven-compiler-plugin 3.x silently ignores (the bytecode level changed from 11 to 8 in a test). It also pins plugins
-   to the versions in its table, without checking whether they are needed.
-4. **It cannot fix build problems.** mvnup only edits POMs. Section 6 of the specification requires building,
-   diagnosing and retrying.
-
-Every mvnup rule is covered and listed in [REPORT.md, "mvnup rules"](REPORT.md#mvnup-rules), including the rules
-deliberately not applied and the reason for each.
+- The only thing the environment guarantees is a standard OS plus JDK 17 — which Maven 4 itself requires. Java is
+  therefore the one language that is certainly available on every machine that can build the migrated project.
+  Shells differ between Windows and Unix, and Python, Groovy, Kotlin scripts or Node are not guaranteed.
+- No build step and no dependencies: the JDK launches the source file directly; nothing is downloaded.
+- Preserving formatting and comments needs a lossless XML editor. The JDK's DOM/StAX APIs normalize attributes,
+  whitespace and the prolog, so the script contains a small parser that keeps every byte of untouched markup and
+  verifies before editing that each POM round-trips exactly.
+- No JDK newer than 17 is required (the script uses only Java 17 language features and APIs).
 
 ## Known limitations
 
-- **Release candidate:** see the note at the top of this file.
-- **Develocity with maven-compiler-plugin 4:** the newest working Develocity extension (2.4.2) logs "Could not extract
-  goal execution properties" for compiler 4 mojos. That compiler is required wherever `<sources>` declares a
-  `targetVersion`. The issue is reported as unresolved (exit code 1); the build itself succeeds.
-- **In-reactor BOM import:** importing a BOM that is built in the same reactor makes Maven 4 warn. Maven offers no
-  alternative, so the warning is reported as unresolved.
-- **NoHttp Checkstyle check:** NoHttp rejects the `http://` namespace of model 4.1.0. The script adds the 4.1.0
-  allowlist pattern to the project's NoHttp Checkstyle file (`nohttp-model-namespace`), but not when the
-  `NoHttpCheck` already has an inline `allowlist`, or when the configuration is not a project file; the failure is
-  then reported as unresolved.
-- **Plexus `@Component` plugins:** Maven 4 reports plugins that use Plexus Component requirements as a plugin
-  validation issue (visible with `-Dmaven.plugin.validation=VERBOSE`, which trial builds use). Plugins are upgraded
-  to the lowest release without it; where no release exists (on 2026-11-19 for example maven-checkstyle-plugin 3.6.0
-  and git-commit-id-maven-plugin 10.0.1), the warning is reported as unresolved.
-- **Profile `<modules>`** stay `<modules>`, because rc-7 cannot write consumer POMs with profile `<subprojects>`
-  (REPORT.md).
-- **Properties that are never defined** are not commented or removed, because they may come from the command line or
-  CI. The trial build reports any that break.
-- **Builds that need external services** (databases, Docker, credentials that are not in `settings.xml`) fail in the
-  baseline as well. Their problems are classified as pre-existing and left untouched.
-- **Windows file permissions:** `mvnw` is marked executable only on POSIX file systems. On Windows, Git keeps the mode
-  of an existing `mvnw`. A newly created one must be marked once with `git update-index --chmod=+x mvnw` before it is
-  committed.
-- The script was tested on Windows 11 with JDK 17, 21 and 25, and on four test projects:
-  - a legacy multi-module build;
-  - a Spring Boot-style application;
-  - a multi-module build with BOM, profiles and resources;
-  - an edge-case project with extensions, antrun, os-maven-plugin, duplicate elements and CI files.
+- **No dependency resolution / no network.** Parents and BOMs outside the project directory are not resolved.
+  Consequences: plugins inherited from an external parent are not upgraded and lifecycle plugin versions are not
+  locked for such POMs (an advisory says so); `${...}` values defined only in external parents cannot be
+  resolved (affected rules skip and advise).
+- **Maven 4 betas.** Only plugins whose Maven 4 version delivers a Maven 4 feature are switched to a 4.x beta
+  (compiler, install, deploy). `maven-jar-plugin` 4.0.0-beta-2 attaches the main artifact twice and
+  `maven-source-plugin` 4.0.0-beta-1 fails with rc-7, so those (and resources/clean) stay on 3.x. With
+  `maven-enforcer-plugin` 3.5.0 the 4.x install plugin fails; the script therefore raises enforcer to 3.6.0.
+  Other old Maven 3 plugins in the same build could interact similarly with the 4.x install/deploy plugins.
+- **Annotation processors** are converted to `<type>processor</type>` dependencies. With rc-7 + compiler
+  4.0.0-beta-5 the *transitive* dependencies of such a dependency end up on the class path instead of the
+  processor path, so processors with runtime dependencies (e.g. AutoService, Dagger) need those dependencies
+  declared as `processor` too. Each conversion is listed as an advisory.
+- **Profile activation.** Only `<property><name>packaging</name>` activations are converted (to
+  `<activation><packaging>`). Other activations are not rewritten as `<condition>` because conditions resolve
+  POM properties as well and have no `null` literal, so a 1:1 translation is not possible. A `pom`-packaged POM
+  that uses the new activation gets `preserve.model.version="true"` (rc-7 refuses to install it otherwise), which
+  makes its published POM readable for Maven 4 consumers only.
+- **Resources** are not moved to `<sources>` when a parent and a child both declare them (Maven 3 replaced the
+  inherited list, `<sources>` merge it) or when a profile declares them (profiles have no `<sources>`).
+- **Subproject discovery:** removing a `<subprojects>` list makes the build order of subprojects *without*
+  dependencies on each other follow the directory listing.
+- **Java level:** when nothing declares a level and the build has no external parent, the former compiler 3.x
+  default (Java 8) is made explicit. With an external parent the parent's level is kept as is.
+- Property resolution is simplified (project properties, `.mvn` user properties, `project.*`; no profiles,
+  settings or environment).
+- Only the project directory is changed: `settings.xml`, `toolchains.xml`, CI pipelines, `MAVEN_OPTS` and the
+  `mvnw` scripts themselves are not modified. Report plugins under `<reporting>` are not upgraded.
+- POMs that cannot be round-tripped byte-for-byte (unusual encodings) are refused, not edited. A comment directly
+  above a removed element stays in place.
+- The written files are each replaced atomically, but the set of files is not one transaction.
+
+## Files
+
+| File | Content |
+|---|---|
+| `migrate.java` | The script: target constants, rule registry, rules, engine, POM/XML helpers. |
+| `SOURCES.md` | Every source used, plus the experiments run against Maven 4.0.0-rc-7. |
+| `docs/ARCHITECTURE.md` | Design, data flow, and how to add/change/remove a rule (worked example). |
+| `AGENTS.md` | Instructions for AI coding agents working on the script. |

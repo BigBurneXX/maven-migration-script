@@ -1,226 +1,200 @@
-# Architecture of migrate.java
+# Architecture of `migrate.java`
 
-`migrate.java` is one Java 17 source file (package `migrate`), started with `java migrate.java`. It consists of a
-small engine plus self-contained rules held in one central registry. This document explains the design and data flow,
-and how to add, change or remove a rule. Conventions for maintainers are in [../AGENTS.md](../AGENTS.md).
+## Goals that shaped the design
 
-## 1. Design principles
+1. **One file, no dependencies.** The script runs with `java migrate.java` on a bare JDK 17. Everything —
+   rules, engine, XML editor — is in `migrate.java`, organized in numbered sections.
+2. **A rule is the unit of change.** Each migration rule is one self-contained class. The engine never knows
+   what a rule does; it only runs the rules listed in the registry, in order.
+3. **Nothing is written unless everything succeeded.** Rules work on in-memory documents. Files are written at
+   the very end, after every document has been re-serialized and re-parsed.
+4. **Lossless editing.** Untouched parts of a POM are written back byte for byte (encoding, BOM, line endings,
+   indentation, attribute quoting, comments, CDATA, DOCTYPE).
 
-1. **Everything is planned in memory, and the project is written once.** The project is loaded into an immutable
-   `ProjectState`. Rules and fixes produce new states and never touch the disk. Only at the end does
-   `FileWriterAtomic` write each changed file, through a temporary file plus a rename. `--dry-run` therefore shows
-   exactly what would be written.
-2. **Lossless text.** Files are decoded with their exact charset, BOM and line endings (`TextFiles`, `DecodedText`).
-   XML is parsed by an offset-preserving parser (`XmlParser` → `XmlDocument`). It is edited by splicing text ranges
-   (`XmlEditor` → `TextEdit`), so everything that is not edited stays byte-identical. New elements copy the
-   indentation and line separator of their neighbours (`XmlFormatting`).
-3. **Rules are pure.** A rule's `detect(state, ctx)` depends only on its arguments. `RuleContext` is read-only. The
-   facts it provides, such as the effective model, available versions and the minimum build JDK, are collected before
-   the rules run. This makes rules testable without Maven, and the engine idempotent.
-4. **Each rule is self-contained.** A rule is one class with a `RuleInfo` (id, title, rationale, source, kind) plus
-   detect and apply. The registry is the only list of rules. Rule-specific knowledge, such as version tables, lives in
-   the rule or in the `Knowledge` section.
-5. **Version-specific facts live in one place.** `Target` (the Maven version and everything derived from it) and
-   `Knowledge` (plugin minimums, lifecycle defaults, Nisse/Nashorn versions) are the sections to edit when
-   retargeting.
+## File layout
 
-## 2. File layout
+| Section | Content | Who edits it |
+|---|---|---|
+| 1. `Target` | Maven version, model version/namespace/schema, distribution checksum, Maven 4 plugin versions, rc-7 lifecycle plugin defaults, packaging → plugin map | Retargeting |
+| 2. `Src` | Citation constants (URLs, `SOURCES.md#experiments`) | Adding a source |
+| 3. `registry()` | Ordered list of all rules | Adding/removing/reordering rules |
+| 4. Rules | One `static final class …Rule extends Rule` per rule | Adding/changing rules |
+| 5. Rule API | `Rule` (id, title, rationale, sources, `apply`) and `Ctx` (what a rule may touch) | Rarely |
+| 6. Engine | CLI, `Project` (discovery, POM graph, text files), `Report`, `Writer` | Never for rule work |
+| 7. POM helpers | `Pom`, `Poms` (navigation/edit helpers), `TextFile`, `Props`, `MavenConfig` | When a helper is missing |
+| 8. XML | `XmlDoc`, `XElement`, `XmlParser`, `Schema` (element order) | Rarely |
+| 9. `Versions` | Maven-style version comparison | Rarely |
 
-Search for `// SECTION:` to jump between the parts:
-
-| Section | Contents |
-|---------|----------|
-| header + `Migrate`, `Options`, `OptionsParser` | entry point, command line |
-| Target and knowledge tables | `Target`, `Sources`, `Knowledge`, `KnownPluginMinimum` |
-| Files | `TextFiles`, `DecodedText`, `ProjectFile`, `FileScope`, `ProjectState`, `ProjectLoader`, `FileWriterAtomic` |
-| Lossless XML | `XmlParser`, `XmlDocument`, `XmlElement`, `XmlAttribute`, `XmlEditor`, `TextEdit`, `XmlSnippet`, `XmlFormatting` |
-| POM model helpers | `Gav`, `Pom`, `Reactor`, `Expressions`, `MavenVersion` (Maven's version ordering) |
-| Rule API | `RuleInfo`, `RuleKind`, `Finding`, `FileChange`, `MigrationRule`, `FixRule`, `FixCandidate`, `Problem`, `MigrationEngine` |
-| Rule helpers | `PomRules.eachPom`, `PomEditStep`, `VersionLocation`, `PluginEdits`, `MultiPomEdit` |
-| RULES – … (four sections) | one class per rule |
-| Rule registry | `RuleRegistry.migrationRules()`, `RuleRegistry.fixRules()` |
-| Effective model | `EffectiveModel`, `EffectiveProject` (parsed from `help:effective-pom`) |
-| Environment | `JdkFinder`, `MavenSettings` (read only), `RepositoryClient` (`maven-metadata.xml`), `GitStatus` |
-| Trial builds | `BuildRunner` (scratch copies, processes, timeout, cache), `LogParser`/`LogScan`, `Bytecode` |
-| Rule context and fix loop | `DefaultRuleContext`, `FixLoop`, `FixTarget`, `FixJudge`, `FixDecisions`, `Baselines`, `Causes` |
-| `--verify` | `EffectivePomComparison`, `PomDifference` |
-| Report | `Summary`, `TextReport`, `JsonReport`, `UnifiedDiff` |
-| Orchestration | `Migration` (one run), `BaselineBuilder`, `SummaryAssembler`, `Verification` |
-
-## 3. Data flow of one run
+## Data flow
 
 ```
-Options ──► Migration.run
-             │
-             ├─ ProjectLoader ──► ProjectState (immutable: path → ProjectFile with text/bytes/charset/BOM/scope)
-             ├─ GitStatus (refuse dirty tree unless --force)
-             ├─ BaselineBuilder: Maven 3 build of a scratch copy ──► Baseline (problems, bytecode levels)
-             │
-             ├─ MigrationEngine.run(state, ctx)         ◄── RuleRegistry.migrationRules()
-             │     repeat: for each rule: findings = rule.detect(state, ctx); state = rule.apply(state, findings)
-             │     until a pass changes nothing (fixpoint)  ──► MigrationResult (state, ChangeRecords, notes)
-             │
-             ├─ FixLoop.run                              ◄── RuleRegistry.fixRules()
-             │     build state with ./mvnw (Maven 4) in a scratch copy ──► BuildResult ──► LogParser ──► Problems
-             │     Baselines/Causes: drop pre-existing problems, attribute the rest to changes
-             │     FixDecisions: per scope (e.g. one plugin) a FixTarget walks its candidates
-             │       (lowest first → highest → bisection, ≤ 5 attempts), independent targets share a build
-             │     StateComposer: state = migrated state + accepted candidates; failed attempts are reverted
-             │     ──► FixLoopResult (final state, attempts, unresolved issues)
-             │
-             ├─ FileWriterAtomic (skipped with --dry-run: UnifiedDiff instead)
-             ├─ Verification (--verify): effective POM Maven 3 vs Maven 4 ──► PomDifferences
-             └─ SummaryAssembler ──► Summary ──► TextReport | JsonReport, exit code
+java migrate.java [--dry-run] <dir>
+        │
+        ▼
+ main ──► run(dir)
+            │
+            ├─ Project.load(dir)
+            │     ├─ start at <dir>/pom.xml, follow <modules>/<subprojects> (also in profiles),
+            │     │  4.1.0 auto-discovery, and parents inside <dir> reached via relativePath
+            │     ├─ XmlDoc.load: decode (XML declaration encoding, BOM), parse losslessly,
+            │     │  verify serialize(parse(bytes)) == bytes  (otherwise: refuse, exit 2)
+            │     └─ link each Pom to its parent Pom inside the build
+            │
+            ├─ for rule in registry():           (fixed order)
+            │     rule.apply(new Ctx(project, rule))
+            │        • reads/edits XElements of Poms and TextFiles (.mvn/*) in memory
+            │        • records ctx.change(...) / ctx.advise(...) in the Report
+            │     any exception ──► abort, nothing written, exit 2
+            │
+            ├─ project.pendingUpdates()
+            │     serialize every document, re-parse it (well-formedness), keep only changed files
+            │
+            ├─ --dry-run: print Report.render(...) to stdout, exit 0
+            └─ otherwise: Writer.writeAll(updates + REPORT.md)
+                  • refuses paths outside <dir> (real path check, no symlinks)
+                  • stages each file as a temp file in its directory, then atomic move; deletions last
+                  • nothing changed → nothing written (REPORT.md untouched) → idempotent
 ```
 
-Important details:
-
-- **Scratch copies and caching.** Every trial build runs in a fresh copy under the system temp directory. Results
-  are cached by the hash of the state plus the build settings, so a state that was already built is never built
-  again. After the first build that resolved everything, builds run offline (`-o`). Any candidate with
-  `needsNetwork` switches the next build back online.
-- **Effective model.** The first Maven 4 trial build runs `help:effective-pom`. Its model is frozen for all later
-  rule passes, which prevents oscillation (rules undoing each other's changes as the model shifts).
-- **Attribution.** A problem counts as caused by the migration only if it is absent from the baseline, compared by
-  key, or by message similarity of at least 0.6 for warnings and failures. A problem in an execution that the
-  baseline never reached counts as *unmasked*, not caused. A fix is judged *inconclusive* if the build stopped before
-  reaching the target's executions.
-- **Global and plugin scopes.** Candidates for a `plugin:` scope are independent of each other and are tried in
-  parallel in one build. Global targets, such as resources or manifests, are tried alone.
-
-## 4. The rule API
+## The rule contract
 
 ```java
-interface MigrationRule {
-    RuleInfo info();                                          // id, title, rationale, source, kind
-    List<Finding> detect(ProjectState state, RuleContext ctx); // pure
-    default ApplyResult apply(ProjectState state, List<Finding> findings) { ... } // rarely overridden
-}
-
-interface FixRule {
-    RuleInfo info();
-    List<FixCandidate> candidates(Problem problem, ProjectState state, RuleContext ctx); // empty = not mine
-}
-
-record FixCandidate(String description, String scopeKey, boolean needsNetwork,
-                    Function<ProjectState, List<Finding>> plan) {}
-```
-
-A `Finding` is one of:
-- a **change**: a path, a message and a `FileChange`, which is either a set of XML text edits or a new file text;
-- an **issue**: something the rule cannot fix, reported as unresolved;
-- a **suggestion**: reported only.
-
-Helpers:
-- `PomRules.eachPom(state, ctx, (pom, editor, reactor) -> messages)` runs an edit step on every reactor POM and turns
-  the edits into findings. It is how most POM rules are written.
-- `VersionLocation` finds where a plugin version is really written: the element itself, or the property it
-  references, possibly in a parent POM.
-- `PluginEdits` sets or manages plugin versions in a consistent way.
-
-**Rule kinds** (`RuleKind`) determine how a change is reported:
-
-| Kind | Meaning |
-|------|---------|
-| `REQUIRED` | Maven 4 fails or warns without it |
-| `MODERNIZATION` | a Maven 4 feature |
-| `REMOVAL` | something Maven 4 makes unnecessary |
-| `PLUGIN_UPGRADE` | a version change |
-| `SCOPED_FIX` | a file outside the always-in-scope set |
-| `ADVICE` | suggestions only |
-
-Every file in the state carries a `FileScope`:
-- `ALWAYS`: POMs, `.mvn/**` and the wrapper scripts, which `ProjectLoader` loads.
-- `FIX_ONLY`: any other file, which a rule must load explicitly through `ctx.view()`.
-
-By convention, only `SCOPED_FIX` rules (currently `ci-build-environment` and `nohttp-model-namespace`) load `FIX_ONLY`
-files. The engine does not
-enforce this, so reviewers check it. This is listed under pitfalls in AGENTS.md.
-
-## 5. How to add, change or remove a rule
-
-**Add:**
-1. Write one `final class` that implements `MigrationRule` (it changes content) or `FixRule` (it reacts to a trial
-   build problem). Put it in the matching RULES section.
-2. Give it a `static final RuleInfo INFO` with a unique kebab-case id, a one-line title, a rationale that says why the
-   change is needed or safe, a source URL (an authoritative one, or `REPORT.md#verified-by-experiment`), and a kind.
-3. Add it to `RuleRegistry`. The order only affects the readability of the change log, because the engine iterates to
-   a fixpoint.
-4. Add a unit test that runs the rule on a small in-memory reactor and checks the edited text exactly, including
-   formatting. Also add a test that a second run finds nothing (idempotency).
-5. Document the rule in REPORT.md (sections 3, 4 and 5 as applicable) and its sources in SOURCES.md.
-
-**Change:** change only the rule class and its test. If its facts are version-specific, put them in `Knowledge` and
-update the source in SOURCES.md.
-
-**Remove:** delete the class and its registry entry, its tests, and its rows in REPORT.md. Nothing else refers to a
-rule.
-
-### Worked example: `http-repositories`
-
-Task: rc-7's mvnup rewrites `http://` repository URLs to `https://`. Maven has blocked external HTTP repositories since 3.8.1,
-so this is not a Maven 4 change, and a rewritten URL may point to a different server. The script should therefore
-only report it.
-
-1. **Class** (in the section "RULES – POM model, continued"):
-
-```java
-/** Suggests HTTPS for plain-HTTP repository URLs (report only). */
-final class HttpRepositoryRule implements MigrationRule {
-    static final RuleInfo INFO =
-            new RuleInfo(
-                    "http-repositories",
-                    "Suggest HTTPS for repositories declared with http:// URLs",
-                    "rc-7's mvnup rewrites http:// repository URLs to https://. Maven blocks"
-                            + " external HTTP repositories by default since 3.8.1, so this is not caused by Maven 4,"
-                            + " and the HTTPS server may differ; the script therefore only reports it.",
-                    Sources.MVNUP_SRC + "RepositoryHttpsUpgradeStrategy.java; "
-                            + "https://maven.apache.org/docs/3.8.1/release-notes.html",
-                    RuleKind.ADVICE);
-
-    private static final Set<String> REPOSITORY_ELEMENTS =
-            Set.of("repository", "pluginRepository", "snapshotRepository");
-
-    @Override
-    public RuleInfo info() {
-        return INFO;
+static final class ExampleRule extends Rule {
+    // Source: <URL> (<what the source says>)        <- required next to every rule
+    ExampleRule() {
+        super("example-id",                  // stable kebab-case id, shown in REPORT.md
+              "Short title",                 // one line, shown in REPORT.md
+              "Default 'why' for changes",   // used when ctx.change(...) gets no explicit reason
+              Src.MIGRATION, Src.EXPERIMENT);// at least one citation (constructor enforces it)
     }
 
     @Override
-    public List<Finding> detect(ProjectState state, RuleContext ctx) {
-        List<Finding> findings = new ArrayList<>();
-        for (Pom pom : ctx.reactor(state).poms().values()) {
-            for (XmlElement e : pom.root().descendants()) {
-                String url = Objects.equals(e.localName(), "url") ? pom.doc().textOf(e) : null;
-                if (url != null && url.startsWith("http://") && e.parent() != null
-                        && REPOSITORY_ELEMENTS.contains(e.parent().localName())) {
-                    findings.add(Finding.suggestion(pom.path(), "repository URL " + url + " uses http://; ..."));
-                }
+    void apply(Ctx ctx) { ... }
+}
+```
+
+A rule **must**
+
+- be **idempotent**: on an already migrated project it must change nothing and record nothing. Check the target
+  state first (e.g. "is the namespace already 4.1.0?") instead of blindly re-applying.
+- edit **only** through the in-memory model: `XElement` methods for POMs, `ctx.project().text(".mvn/…")` for
+  other files. Never use `Files.write` — the engine owns all writing (and `--dry-run`).
+- record every modification with `ctx.change(pom, what)` (or with an explicit `why`), and everything that needs
+  a human with `ctx.advise(pom, message)`. A change that is not recorded is a bug.
+- throw only for programming errors; a `RuntimeException` aborts the whole run safely.
+
+What a rule can use:
+
+| Need | API |
+|---|---|
+| All POMs (build order: root first) | `ctx.poms()`; root POM `ctx.project().top()`; inheritance roots `ctx.project().inheritanceRoots()`; a POM's descendants `ctx.project().subtree(pom)` |
+| Parent inside the build | `pom.parent()`, `pom.ancestors()`; find a project: `ctx.project().findByGa(g, a)` |
+| Coordinates/properties | `pom.artifactId()`, `pom.groupIdRaw()`, `pom.versionRaw()`, `pom.packaging()`, `pom.property(name)`, `pom.resolve("${…}")` |
+| Navigation | `el.child("build", "plugins")`, `el.childText("version")`, `el.elements("plugin")`, `el.descendants()`, `el.attr(name)`, `el.attrNames()` |
+| Typical POM places | `Poms.modelContainers(pom)` (project + profiles), `Poms.builds`, `Poms.plugins(pom[, g, a])`, `Poms.pluginsIn(build)`, `Poms.configurations(plugin)`, `Poms.dependencyLists(pom, includeManagement)`, `Poms.profiles` |
+| Editing | `el.setText(v)`, `el.rename(n)`, `el.remove()`, `el.add(name[, text])` (inserted at the schema position with detected indentation), `el.getOrAdd(name)`, `el.addAfter(sibling, name, text)`, `el.setAttr/removeAttr`, `el.collapseIfEmpty()` |
+| Edit helpers | `Poms.setValue(ctx, pom, el, value, what)` (follows `${property}` to its definition), `Poms.setProperty`, `Poms.findOrAddPlugin`, `Poms.mainSource(pom, scope, lang)`, `Poms.removeIfEmpty`, `Poms.removeIfBare`, `Poms.removeEmptyChain` |
+| Other files | `TextFile f = ctx.project().text(".mvn/maven.config")`; `f.exists()`, `f.lines()`, `f.setLines(..)`, `f.set(..)`, `f.delete()`; `Props.get/set/remove` for `.properties`; `MavenConfig.tokens(line)`; `XmlDoc.parse(text, name)` for XML files |
+| Versions | `Versions.compare(a, b)`, `Versions.major(v)` |
+
+## Ordering
+
+`registry()` runs rules top to bottom; each rule sees the result of the previous ones. The comments in the
+registry name every ordering dependency, e.g.
+
+- `PluginUpgradesRule` → `Maven4NativePluginsRule` → `LockLifecyclePluginVersionsRule` (later rules must not
+  re-pin what earlier ones set);
+- `RetiredSourceLevelToolchainRule` before `CompilerTargetToSourcesRule` (it reads the declared Java level);
+- `ModelVersionRule` is the first 4.1.0 rule; `ChildCoordinatesInferenceRule` before `ParentInferenceRule`;
+  `BomPackagingRule` before `ReactorManagedDependencyRule`; `ModelVersionInferenceRule` last.
+
+Place a new rule after the rules whose output it reads and before the rules that read its output.
+
+## How to add a rule — step by step
+
+1. **Find and record the source.** Find the official statement (Maven docs, release notes, rc-7 source/mvnup).
+   Add it to `SOURCES.md` (and to `Src` if it is reused). If the behaviour is not documented precisely, verify it
+   with Maven 4.0.0-rc-7 and add an `X…` entry to the *Experiments* table.
+2. **Write the class** in section 4, next to related rules: constructor with id/title/rationale/sources, a
+   `// Source:` comment, and `apply`. Make it idempotent and record every change.
+3. **Register it** in `registry()` at the right position (see *Ordering*). Nothing else in the engine changes.
+4. **Compile strictly:** `javac -Xlint:all -Werror -d <tmp> migrate.java` (must be warning-free).
+5. **Test** on a sample project: `--dry-run` (no file touched, report shows the change), real run, second run
+   ("Nothing to migrate"), then `mvn verify` with Maven 4.0.0-rc-7.
+6. **Document**: if the rule adds a limitation, add it to README *Known limitations*.
+
+### Worked example: drop `<prerequisites>` from non-plugin projects
+
+*(Illustration of the procedure only — this rule is not part of the script.)*
+
+Step 1 — source: the POM reference defines `prerequisites/maven` as "For a plugin project (packaging is
+maven-plugin), the minimum version of Maven required to use the resulting plugin". The reference is already in
+`SOURCES.md` (D7) and in `Src.MODEL`, so no new entry is needed.
+
+Step 2 — the class, placed in section 4 near `DeprecatedModelElementsRule`:
+
+```java
+/** Removes <prerequisites> from projects that are not Maven plugins. */
+static final class PrerequisitesRule extends Rule {
+    // Source: https://maven.apache.org/ref/4.0.0-rc-7/api/maven-api-model/maven.html (prerequisites/maven:
+    //         "For a plugin project (packaging is maven-plugin), the minimum version of Maven required ...")
+    PrerequisitesRule() {
+        super("prerequisites", "Drop <prerequisites> outside plugin projects",
+                "Model 4.1.0 defines prerequisites/maven for plugin projects (packaging maven-plugin) only.",
+                Src.MODEL);
+    }
+
+    @Override
+    void apply(Ctx ctx) {
+        for (Pom pom : ctx.poms()) {
+            XElement prerequisites = pom.root().child("prerequisites");
+            if (prerequisites == null || "maven-plugin".equals(pom.packaging())) {
+                continue;                       // nothing to do -> idempotent
             }
+            prerequisites.remove();             // also removes its indentation
+            ctx.change(pom, "removed <prerequisites>");
         }
-        return findings;
     }
 }
 ```
 
-   A rule that *changes* something would use `PomRules.eachPom` and the `XmlEditor` instead, for example
-   `ed.setText(urlElement, "https://...")`, and return `Finding.edit(...)` findings. The default `apply` handles those.
+Step 3 — registry:
 
-2. **Registry:** add `new HttpRepositoryRule()` to `RuleRegistry.migrationRules()`, here under the comment
-   "reported only, never applied".
-3. **Test** (in `UnitTests`): build a state with a POM that contains
-   `<repository><url>http://repo.example</url></repository>`. Run `new HttpRepositoryRule().detect(...)` and check
-   that there is one finding of type `SUGGESTION` and that the file is unchanged.
-4. **Documentation:** a row in REPORT.md section 3 (mvnup table), section 4.1, and the coverage matrix.
+```java
+                new DeprecatedModelElementsRule(),
+                new PrerequisitesRule(),
+                new ResourceFilteringBinaryRule(),
+```
 
-## 6. Retargeting
+Steps 4–6 — compile with `-Xlint:all -Werror`, run `--dry-run`, run twice, build with rc-7. The report now has
+a `prerequisites` row in the summary and one line per removed element, citing `Src.MODEL`.
 
-To move to another Maven 4 version, for example the GA release:
+## How to change a rule
 
-1. `Target`: `MAVEN_VERSION`, `DISTRIBUTION_SHA256` (verify the SHA-512 first), the model version if a newer model
-   exists, and `WRAPPER_VERSION`.
-2. `Knowledge`: `LIFECYCLE_DEFAULTS` (from `maven-core`'s `plugin-versions.properties` / `pom.xml`), `PLUGIN_MINIMUMS`
-   and `PLUGIN_DEPENDENCY_MINIMUMS` (from mvnup's `PluginUpgradeStrategy`), `COMPILER_FOR_SOURCES`, and the
-   Nisse/Nashorn versions.
-3. `Sources`: the tag in the source URLs.
-4. Check every rule whose rationale cites an experiment in REPORT.md#verified-by-experiment, and rerun the harness.
+1. Find it by id: search for `super("<id>"` in `migrate.java`; the id is also in every report line.
+2. Change the logic inside the class only. Keep it idempotent and keep the `// Source:` comment and the sources
+   in the constructor accurate (update `SOURCES.md` if a new source is used).
+3. Data-driven rules are changed by editing their table, e.g. a new minimum plugin version is one line in
+   `PluginUpgradesRule.MINIMUM`:
+
+   ```java
+   "org.apache.maven.plugins:maven-javadoc-plugin", new String[] {"3.12.0", null, null},
+   ```
+
+   (columns: minimum version, latest 4.x pre-release to keep or `null`, minimum JDK or `null`).
+4. Run steps 4–5 of *How to add a rule*.
+
+## How to remove a rule
+
+1. Delete its line from `registry()` and delete its class.
+2. Check the registry comments: if another rule was ordered relative to it, keep that order consistent.
+3. Remove sources that nothing cites any more from `Src` (the compiler does not warn about unused constants) and
+   from `SOURCES.md`, and remove README limitations that only concerned this rule.
+4. Compile strictly and re-run the sample projects.
+
+## Retargeting to another Maven version
+
+1. Update section 1 (`Target`): Maven version, checksum, Maven 4 plugin versions, lifecycle defaults (from the
+   new `maven-core` `pom.xml`).
+2. Re-read the new release notes and mvnup sources; update rule tables (e.g. `PluginUpgradesRule.MINIMUM`).
+3. Re-run the experiments in `SOURCES.md` whose results rules rely on (X1–X16), adjust rules where results differ.
