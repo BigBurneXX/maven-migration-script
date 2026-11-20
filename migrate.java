@@ -76,6 +76,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -573,6 +574,21 @@ final class Sources {
 
     /** Nisse README (OS detector drop-in replacement). */
     static final String NISSE = "https://github.com/maveniverse/nisse";
+
+    /** rc-7 LookupInvoker: System.out/System.err lines are logged as "[stdout]"/"[stderr]". */
+    static final String STDERR_PREFIX =
+            "https://github.com/apache/maven/blob/maven-4.0.0-rc-7/impl/maven-cli/src/main/java/org/"
+                + "apache/maven/cling/invoker/LookupInvoker.java";
+
+    /** NoHttp's Checkstyle check (allowlist properties), tag 0.0.11 (latest release). */
+    static final String NOHTTP_CHECK =
+            "https://github.com/spring-io/nohttp/blob/0.0.11/nohttp-checkstyle/src/main/java/io/"
+                    + "spring/nohttp/checkstyle/check/NoHttpCheck.java";
+
+    /** NoHttp's built-in allowlist (has the 4.0.0 POM namespace, not 4.1.0), tag 0.0.11. */
+    static final String NOHTTP_ALLOWLIST =
+            "https://github.com/spring-io/nohttp/blob/0.0.11/nohttp/src/main/resources/io/spring/"
+                    + "nohttp/allowlist.txt";
 
     /**
      * Trial builds run by the author against rc-7 on 2026-11-18 (see REPORT.md, "Verified by
@@ -8452,6 +8468,203 @@ final class AntrunNashornRule implements FixRule {
     }
 }
 
+/**
+ * Allows the model 4.1.0 namespace in the project's NoHttp Checkstyle configuration when the NoHttp
+ * check rejects it in a trial build. Maven 4 only accepts the namespace with {@code http://} (it is
+ * an identifier, never fetched), and NoHttp's built-in allowlist contains the 4.0.0 namespace but
+ * no 4.1.0 one in any release. The configuration file is outside the always-in-scope set, so only
+ * the one allowlist pattern is added, mirroring the built-in 4.0.0 entry.
+ */
+final class NoHttpModelNamespaceRule implements FixRule {
+    static final RuleInfo INFO =
+            new RuleInfo(
+                    "nohttp-model-namespace",
+                    "Allow the model 4.1.0 namespace in NoHttp Checkstyle configurations",
+                    "The NoHttp check fails the build on the http:// namespace of model 4.1.0 POMs:"
+                        + " its built-in allowlist has ^http://maven\\.apache\\.org/POM/4\\.0\\.0.*"
+                        + " but no 4.1.0 entry (latest release 0.0.11), and Maven 4 accepts no"
+                        + " https:// namespace. NoHttpCheck adds the patterns of an 'allowlist'"
+                        + " property to the built-in list, so adding the 4.1.0 equivalent of the"
+                        + " built-in entry allows exactly that namespace and changes nothing else"
+                        + " the check reports.",
+                    Sources.NOHTTP_CHECK
+                            + "; "
+                            + Sources.NOHTTP_ALLOWLIST
+                            + "; "
+                            + Sources.WHATS_NEW,
+                    RuleKind.SCOPED_FIX);
+
+    /**
+     * The 4.1.0 counterpart of NoHttp's built-in {@code ^http://maven\.apache\.org/POM/4\.0\.0.*}.
+     */
+    static final String PATTERN = "^http://maven\\.apache\\.org/POM/4\\.1\\.0.*";
+
+    private static final String NOHTTP_GROUP = "io.spring.nohttp";
+    private static final String CHECK_SUFFIX = ".NoHttpCheck";
+    private static final Set<String> LIST_PROPERTIES = Set.of("allowlist", "whitelist");
+
+    @Override
+    public RuleInfo info() {
+        return INFO;
+    }
+
+    @Override
+    public List<FixCandidate> candidates(Problem problem, ProjectState state, RuleContext ctx) {
+        String all = problem.message() + " " + String.join(" ", problem.details());
+        if (!all.contains("NoHttp") || !all.contains(Target.MODEL_NAMESPACE)) {
+            return List.of();
+        }
+        Set<String> configs = new TreeSet<>();
+        for (Pom pom : ctx.reactor(state).poms().values()) {
+            configs.addAll(configLocations(pom));
+        }
+        List<ProjectFile> fixable =
+                configs.stream()
+                        .map(path -> load(state, ctx, path))
+                        .flatMap(Optional::stream)
+                        .filter(f -> parse(f).map(d -> !modulesToFix(d).isEmpty()).orElse(false))
+                        .toList();
+        if (fixable.isEmpty()) {
+            return List.of();
+        }
+        List<String> paths = fixable.stream().map(ProjectFile::path).toList();
+        return List.of(
+                new FixCandidate(
+                        "allow " + Target.MODEL_NAMESPACE + " in the NoHttp allowlist of " + paths,
+                        "nohttp-allowlist",
+                        /* needsNetwork= */ false,
+                        s -> fixable.stream().map(NoHttpModelNamespaceRule::allow).toList()));
+    }
+
+    /**
+     * Returns the project-relative Checkstyle configuration files of the plugins in a POM that
+     * depend on NoHttp. Locations are resolved against the POM's directory, as
+     * maven-checkstyle-plugin does; URLs, classpath resources, absolute paths and unresolved
+     * expressions are skipped.
+     *
+     * @param pom a reactor POM
+     * @return relative paths (the files may not exist)
+     */
+    static List<String> configLocations(Pom pom) {
+        List<String> result = new ArrayList<>();
+        for (XmlElement plugin : pom.allPlugins()) {
+            boolean usesNoHttp =
+                    plugin.path("dependencies").stream()
+                            .flatMap(d -> d.children("dependency").stream())
+                            .anyMatch(d ->
+                                    Objects.equals(
+                                            pom.doc().childText(d, "groupId"), NOHTTP_GROUP));
+            if (!usesNoHttp) {
+                continue;
+            }
+            for (XmlElement e : plugin.descendants()) {
+                if (Objects.equals(e.localName(), "configLocation")) {
+                    resolve(pom, pom.doc().textOf(e).trim()).ifPresent(result::add);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Optional<String> resolve(Pom pom, String location) {
+        String value = location;
+        for (String basedir : List.of("${basedir}", "${project.basedir}")) {
+            if (value.startsWith(basedir)) {
+                value = value.substring(basedir.length()).replaceFirst("^[/\\\\]", "");
+            }
+        }
+        value = value.replace('\\', '/');
+        boolean external =
+                value.isEmpty()
+                        || value.contains("${")
+                        || value.contains(":")
+                        || value.startsWith("/");
+        return external
+                ? Optional.empty()
+                : Optional.of(PathNames.normalize(PathNames.join(pom.dir(), value)));
+    }
+
+    private static Optional<ProjectFile> load(ProjectState state, RuleContext ctx, String path) {
+        ProjectFile inState = state.files().get(path);
+        if (inState != null) {
+            return inState.binary() ? Optional.empty() : Optional.of(inState);
+        }
+        return ctx.view().read(path).flatMap(bytes -> decode(path, bytes));
+    }
+
+    /** Decodes a configuration file read from disk; empty if its bytes are not valid text. */
+    private static Optional<ProjectFile> decode(String path, byte[] bytes) {
+        try {
+            DecodedText d = TextFiles.decode(path, bytes, /* xml= */ true);
+            return Optional.of(
+                    new ProjectFile(
+                            path,
+                            d.text(),
+                            bytes,
+                            d.charset(),
+                            d.bom(),
+                            /* executable= */ false,
+                            FileScope.FIX_ONLY));
+        } catch (IllegalStateException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Returns the NoHttpCheck modules of a Checkstyle configuration that have no inline allowlist
+     * yet. Modules with an inline list are left alone: a second pattern cannot be added to an
+     * attribute value without guessing its line format.
+     *
+     * @param doc the parsed configuration file
+     * @return modules to extend
+     */
+    static List<XmlElement> modulesToFix(XmlDocument doc) {
+        List<XmlElement> result = new ArrayList<>();
+        for (XmlElement e : doc.root().descendants()) {
+            boolean check =
+                    Objects.equals(e.localName(), "module")
+                            && e.attribute("name")
+                                    .map(a -> a.value().trim().endsWith(CHECK_SUFFIX))
+                                    .orElse(false);
+            boolean hasList =
+                    e.children("property").stream()
+                            .flatMap(p -> p.attribute("name").stream())
+                            .anyMatch(a -> LIST_PROPERTIES.contains(a.value().trim()));
+            if (check && !hasList) {
+                result.add(e);
+            }
+        }
+        return result;
+    }
+
+    /** Parses a configuration file; empty if it is not well-formed XML. */
+    private static Optional<XmlDocument> parse(ProjectFile file) {
+        try {
+            return Optional.of(XmlDocument.parse(file.text()));
+        } catch (XmlException e) {
+            return Optional.empty();
+        }
+    }
+
+    private static Finding allow(ProjectFile file) {
+        XmlDocument doc = XmlDocument.parse(file.text());
+        XmlEditor ed = new XmlEditor(doc);
+        for (XmlElement module : modulesToFix(doc)) {
+            ed.insertChild(
+                    module,
+                    null,
+                    XmlSnippet.verbatim(
+                            "property",
+                            "<property name=\"allowlist\" value=\"" + PATTERN + "\"/>"));
+        }
+        return new Finding(
+                file.path(),
+                "NoHttpCheck: added allowlist property " + PATTERN + " (model 4.1.0 namespace)",
+                FindingType.CHANGE,
+                new FileChange.PutFile(file.withText(ed.result())));
+    }
+}
+
 // =====================================================================================================================
 // SECTION: Rule registry - the only list to edit when adding, reordering or removing a rule
 // =====================================================================================================================
@@ -8523,6 +8736,7 @@ final class RuleRegistry {
                 new FilteredBinaryResourceRule(),
                 new AutomaticModuleNameRule(),
                 new AntrunNashornRule(),
+                new NoHttpModelNamespaceRule(),
                 new PluginVersionSearchRule());
     }
 }
@@ -9422,6 +9636,15 @@ record BuildResult(
 final class BuildRunner {
     private static final String HELP_PLUGIN =
             "org.apache.maven.plugins:maven-help-plugin:3.5.1:effective-pom";
+
+    /**
+     * Makes Maven print its plugin validation report with every issue. The default level (INLINE)
+     * prints only "internal" issues and no report, so external issues that Maven 4 adds, such as
+     * Plexus @Component requirements, would stay invisible to the fix loop. Placed before the
+     * user's build arguments, which can override it.
+     */
+    static final String PLUGIN_VALIDATION = "-Dmaven.plugin.validation=VERBOSE";
+
     private static final Set<String> COPY_SKIPPED =
             Set.of(".git", ".svn", ".hg", ".idea", "node_modules");
     private final Path projectDir;
@@ -9467,7 +9690,11 @@ final class BuildRunner {
                 Path effLog = logDir.resolve(id + "-" + request.label() + "-effective-pom.log");
                 execute(scratch, request, args, effLog);
                 if (Files.isRegularFile(out)) {
-                    effective = Optional.of(Files.readString(out, StandardCharsets.UTF_8));
+                    effective =
+                            Optional.of(
+                                    withoutScratch(
+                                            Files.readString(out, StandardCharsets.UTF_8),
+                                            scratch));
                 }
             }
             List<String> args = new ArrayList<>(request.goals());
@@ -9508,6 +9735,33 @@ final class BuildRunner {
                 ScratchCleaner.delete(scratch);
             }
         }
+    }
+
+    /**
+     * Replaces the scratch directory in an effective POM by {@code ${project.basedir}}. Every build
+     * runs in its own scratch copy, so absolute paths in plugin configurations (output directories,
+     * source directories) would otherwise differ between the Maven 3 and the Maven 4 effective POM
+     * in --verify although nothing changed. The placeholder is valid XML text.
+     *
+     * @param text effective POM text
+     * @param scratch scratch directory of the build
+     * @return the text with the scratch directory replaced
+     */
+    static String withoutScratch(String text, Path scratch) {
+        Set<String> roots = new LinkedHashSet<>();
+        roots.add(scratch.toString());
+        try {
+            roots.add(scratch.toRealPath().toString());
+        } catch (IOException e) {
+            // the scratch path itself is enough
+        }
+        String result = text;
+        for (String root : roots) {
+            result =
+                    result.replace(root, "${project.basedir}")
+                            .replace(root.replace('\\', '/'), "${project.basedir}");
+        }
+        return result;
     }
 
     /**
@@ -9555,6 +9809,7 @@ final class BuildRunner {
         cmd.add("-B");
         cmd.add("-e");
         cmd.add("-ntp");
+        cmd.add(PLUGIN_VALIDATION);
         if (request.offline()) {
             cmd.add("-o");
         }
@@ -9877,7 +10132,8 @@ final class LogParser {
     }
 
     private static boolean isMessage(Problem p) {
-        return p.kind() == ProblemKind.WARNING || p.kind() == ProblemKind.ERROR_LINE;
+        return (p.kind() == ProblemKind.WARNING || p.kind() == ProblemKind.ERROR_LINE)
+                && !p.key().startsWith(LogText.VALIDATION_KEY);
     }
 }
 
@@ -9895,6 +10151,12 @@ final class LogScan {
     private String modelModule = "*";
     private boolean inModelBlock;
     private boolean anyFailure;
+    private boolean inValidationReport;
+    private String reportGa = "";
+    private String reportGav = "";
+    private String reportSection = "";
+    private String reportLocality = "";
+    private String reportMojo = "";
 
     /**
      * Creates a scan.
@@ -9934,7 +10196,8 @@ final class LogScan {
     void accept(int i) {
         String line = lines.get(i);
         boolean handled =
-                onMojoHeader(line)
+                onValidationReport(line)
+                        || onMojoHeader(line)
                         || onFailedGoal(line, i)
                         || onProjectErrors(line)
                         || onModelProblem(line);
@@ -9947,6 +10210,76 @@ final class LogScan {
         if (!onReactorFailure(line) && !onErrorLine(line, i)) {
             onWarning(line);
         }
+    }
+
+    /**
+     * Reads the plugin validation report printed at the end of a build. Each issue becomes a
+     * warning of the plugin the report lists it under (not of the last plugin execution), so that
+     * it can be compared with the baseline and fixed by a plugin upgrade. Structure lines of the
+     * report are consumed.
+     */
+    private boolean onValidationReport(String line) {
+        if (!line.startsWith("[WARNING]")) {
+            inValidationReport = false;
+            return false;
+        }
+        String msg = line.substring("[WARNING]".length());
+        msg = msg.startsWith(" ") ? msg.substring(1) : msg;
+        if (LogText.VALIDATION_REPORT.matcher(msg).find()) {
+            inValidationReport = true;
+            reportGa = "";
+            return true;
+        }
+        if (!inValidationReport) {
+            return false;
+        }
+        if (msg.startsWith(LogText.VALIDATION_REPORT_END)) {
+            inValidationReport = false;
+            return true;
+        }
+        Matcher plugin = LogText.VALIDATION_PLUGIN.matcher(msg);
+        Matcher section = LogText.VALIDATION_SECTION.matcher(msg);
+        if (plugin.matches()) {
+            reportGa = plugin.group(1);
+            reportGav = plugin.group(1) + ":" + plugin.group(2);
+            reportSection = "";
+        } else if (section.matches()) {
+            reportSection = Objects.requireNonNullElse(section.group(2), "");
+            reportLocality = Objects.requireNonNullElse(section.group(3), "");
+            reportMojo = "";
+        } else if (!reportGa.isEmpty()) {
+            onValidationItem(msg);
+        }
+        return true;
+    }
+
+    private void onValidationItem(String msg) {
+        Matcher item = LogText.VALIDATION_ITEM.matcher(msg);
+        Matcher mojoIssue = LogText.VALIDATION_MOJO_ISSUE.matcher(msg);
+        String issue = null;
+        if (Objects.equals(reportSection, "Mojo") && item.matches()) {
+            reportMojo = item.group(1);
+        } else if (Objects.equals(reportSection, "Mojo") && mojoIssue.matches()) {
+            issue = mojoIssue.group(1).trim();
+        } else if (Objects.equals(reportSection, "Plugin") && item.matches()) {
+            issue = item.group(1).trim();
+        }
+        if (issue == null) {
+            return;
+        }
+        add(
+                new Problem(
+                        ProblemKind.WARNING,
+                        LogText.VALIDATION_KEY + reportGa + "|" + LogText.normalize(issue),
+                        "*",
+                        reportGa,
+                        issue,
+                        List.of(
+                                "plugin validation ("
+                                        + reportLocality
+                                        + ") of "
+                                        + reportGav
+                                        + (reportMojo.isEmpty() ? "" : ", " + reportMojo))));
     }
 
     private boolean onMojoHeader(String line) {
@@ -10145,6 +10478,40 @@ final class LogText {
     static final Pattern MOJO_HEADER =
             Pattern.compile("^\\[INFO\\] --- (\\S+?):(\\S+?):(\\S+) \\(([^)]*)\\) @ (\\S+) ---");
 
+    /**
+     * First line of the plugin validation report that Maven prints at the end of a build
+     * (DefaultPluginValidationManager, Maven 3.9 and 4): {@code Plugin [EXTERNAL, ...] validation
+     * issues were detected in following plugin(s)}. The report lines below are matched on the
+     * message with the one space after {@code [WARNING]} removed.
+     */
+    static final Pattern VALIDATION_REPORT =
+            Pattern.compile("^Plugin \\[[A-Z, ]+\\] validation issues were detected");
+
+    /** Last line of the plugin validation report. */
+    static final String VALIDATION_REPORT_END =
+            "For more or less details, use 'maven.plugin.validation'";
+
+    /** A plugin entry of the report, "* groupId:artifactId:version" indented by one space. */
+    static final Pattern VALIDATION_PLUGIN = Pattern.compile("^ \\* ([^:\\s]+:[^:\\s]+):(\\S+)$");
+
+    /**
+     * Key prefix of problems from the validation report. The report names the plugin of each issue,
+     * so these problems are never merged into plugin-less "shared" warnings, although the same
+     * issue text (e.g. Plexus @Component) is listed for several plugins.
+     */
+    static final String VALIDATION_KEY = "VALIDATION|";
+
+    /** A section of a report entry: declarations, plugin issues or mojo issues of a locality. */
+    static final Pattern VALIDATION_SECTION =
+            Pattern.compile(
+                    "^  (Declared at location\\(s\\)|(Plugin|Mojo) ([A-Z]+) issue\\(s\\)):$");
+
+    /** An item of a section, "* text" indented by three spaces (declaration, issue or mojo). */
+    static final Pattern VALIDATION_ITEM = Pattern.compile("^   \\* (.+)$");
+
+    /** An issue of a mojo, "- text" indented by five spaces. */
+    static final Pattern VALIDATION_MOJO_ISSUE = Pattern.compile("^     - (.+)$");
+
     /** {@code [ERROR] Failed to execute goal g:a:v:goal (execution) on project p: message}. */
     static final Pattern FAILED_GOAL =
             Pattern.compile(
@@ -10306,7 +10673,9 @@ final class LogText {
 
     /**
      * Returns true for compiler or test output (not Maven or plugin warnings, section 6 of the
-     * specification).
+     * specification). Maven 4 logs every line written to System.err as {@code [WARNING] [stderr]
+     * ...} (LookupInvoker, {@link Sources#STDERR_PREFIX}); during a surefire or failsafe execution
+     * these lines are the stderr of the forked test JVM, which Maven 3 printed without a level.
      *
      * @param mojoGa plugin of the current execution
      * @param msg warning text
@@ -10322,7 +10691,7 @@ final class LogText {
                 mojoGa != null
                         && (mojoGa.endsWith(":maven-surefire-plugin")
                                 || mojoGa.endsWith(":maven-failsafe-plugin"));
-        return testPlugin && msg.startsWith("Tests run:");
+        return testPlugin && (msg.startsWith("Tests run:") || msg.startsWith("[stderr] "));
     }
 
     /**
@@ -10791,6 +11160,8 @@ final class FixTarget {
  * @param extraArgs extra arguments
  * @param jdks available JDKs
  * @param baseline problems of the baseline (null if no baseline ran)
+ * @param baselineBuild the baseline build whose log gave {@code baseline} (null if none ran); its
+ *     log is parsed again with the plugin prefixes of trial builds
  * @param baselineBytecode main-class bytecode levels of the baseline
  */
 record TrialSettings(
@@ -10798,6 +11169,7 @@ record TrialSettings(
         List<String> extraArgs,
         List<Jdk> jdks,
         List<Problem> baseline,
+        BuildResult baselineBuild,
         Map<String, Integer> baselineBytecode) {}
 
 /**
@@ -11170,6 +11542,7 @@ final class StateComposer {
 final class ProblemTriage {
     private final List<FixRule> fixRules;
     private final TrialSettings settings;
+    private final Map<Map<String, String>, List<Problem>> baselineByPrefixes = new HashMap<>();
 
     /**
      * Creates the triage.
@@ -11222,6 +11595,7 @@ final class ProblemTriage {
                         build,
                         settings.baselineBytecode(),
                         Knowledge.lowestSourceLevel(ctx.minimumBuildJdk(state))));
+        List<Problem> baseline = baselineProblems(latest);
         Map<String, Problem> open = new LinkedHashMap<>();
         for (Problem p : problems) {
             boolean offlineArtifact =
@@ -11231,13 +11605,34 @@ final class ProblemTriage {
             if (offlineArtifact) {
                 continue;
             }
-            if (settings.baseline() != null && Baselines.isPreexisting(p, settings.baseline())) {
+            if (baseline != null && Baselines.isPreexisting(p, baseline)) {
                 preexisting.putIfAbsent(p.key(), p);
             } else {
                 open.put(p.key(), p);
             }
         }
         return open;
+    }
+
+    /**
+     * Returns the baseline problems parsed with the same plugin prefixes as the trial build. The
+     * baseline has an effective POM only with --verify; without it, a problem of a plugin outside
+     * org.apache.maven.plugins gets the plugin {@code prefix:<goal prefix>}, while the trial build
+     * names the plugin by groupId:artifactId, so a pre-existing problem would never match and be
+     * "fixed" with a plugin upgrade. The prefixes of the trial build's effective model are
+     * completed with the baseline's own (which win, as they describe the baseline's plugins).
+     *
+     * @param latest effective model of the trial build, or null
+     * @return baseline problems, or null if no baseline ran
+     */
+    private List<Problem> baselineProblems(EffectiveModel latest) {
+        BuildResult build = settings.baselineBuild();
+        if (settings.baseline() == null || build == null || latest == null) {
+            return settings.baseline();
+        }
+        Map<String, String> prefixes = new HashMap<>(LogParser.prefixes(latest));
+        parseModel(build).ifPresent(m -> prefixes.putAll(LogParser.prefixes(m)));
+        return baselineByPrefixes.computeIfAbsent(prefixes, p -> LogParser.parse(build, p));
     }
 
     /**
@@ -11278,6 +11673,15 @@ final class ProblemTriage {
             ProjectState state,
             RuleContext ctx,
             BuildResult build) {
+        for (FixTarget t : targets.values()) {
+            if (t.tentative >= 0 && t.problems.containsKey(p.key())) {
+                // The problem is judged by the target whose candidate is being tried. Asking the
+                // rules again fails for the last candidate (the newest plugin version has no newer
+                // version to offer), so the problem would move to a new target and the attempt
+                // would count as a fix although the problem is still reported.
+                return t;
+            }
+        }
         for (FixRule rule : fixRules) {
             List<FixCandidate> c = rule.candidates(p, state, ctx);
             if (!c.isEmpty()) {
@@ -11752,7 +12156,30 @@ final class EffectivePomComparison {
                     "project.reporting.outputEncoding",
                     "project.build.outputTimestamp");
 
+    /**
+     * Explanation for the central repository that only the Maven 3 effective POM lists: Maven 3's
+     * super POM declares it, rc-7's super POMs (4.0.0 and 4.1.0) declare no repositories. Central
+     * is still used; it is just no longer part of the effective model.
+     */
+    static final String CENTRAL_REMOVED =
+            "Maven "
+                    + Target.MAVEN_VERSION
+                    + " super POM declares no repositories (Maven 3's declares central); "
+                    + Sources.SUPER_POM;
+
     private EffectivePomComparison() {}
+
+    /**
+     * Returns true for the central repository of the Maven 3 super POM that is absent after the
+     * migration (repository keys are {@code repositories:<id>} and {@code
+     * pluginRepositories:<id>}).
+     */
+    private static boolean superPomCentral(String aspect, String key, String after) {
+        return Objects.equals(aspect, "repository")
+                && after == null
+                && (Objects.equals(key, "repositories:central")
+                        || Objects.equals(key, "pluginRepositories:central"));
+    }
 
     /**
      * Compares dependencies (versions and scopes), plugins (versions and configuration),
@@ -11830,7 +12257,8 @@ final class EffectivePomComparison {
             if (Objects.equals(vb, va)) {
                 continue;
             }
-            String explanation = explain(aspect, k, changes);
+            String explanation =
+                    superPomCentral(aspect, k, va) ? CENTRAL_REMOVED : explain(aspect, k, changes);
             out.add(
                     new PomDifference(
                             project,
@@ -12460,6 +12888,7 @@ final class Migration {
                         options.buildArgs(),
                         env.jdks(),
                         baseline.problems().orElse(null),
+                        baseline.problems().isPresent() ? baseline.build().orElse(null) : null,
                         baseline.build().map(BuildResult::bytecode).orElse(Map.of()));
         return new FixLoop(
                         env.runner(),

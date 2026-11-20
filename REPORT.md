@@ -96,7 +96,7 @@ Everything mvnup does in rc-7 was read from its source: all 30 classes under
 ## 4. All changes the script makes
 
 The rule registry (`RuleRegistry` in `migrate.java`) has **30 migration rules**, applied to file content until nothing
-changes, and **6 fix rules**, applied in reaction to trial-build problems. Every change the script makes carries its
+changes, and **7 fix rules**, applied in reaction to trial-build problems. Every change the script makes carries its
 rule id, rationale and source in the summary.
 
 ### 4.1 Migration rules
@@ -143,13 +143,29 @@ rule id, rationale and source in the summary.
 | `filtered-binary-resources` | `MalformedInputException` while filtering | `nonFilteredFileExtensions` for the extensions that occur |
 | `automatic-module-name` | invalid `Automatic-Module-Name` | dashes and other invalid characters become dots |
 | `antrun-nashorn` | antrun `<script language="javascript">` fails on JDK 17 | adds `org.openjdk.nashorn:nashorn-core:15.7` as a plugin dependency |
-| `plugin-version-search` | any plugin that fails or warns under Maven 4 | candidates from `maven-metadata.xml`. The search tries the lowest newer release line first, then the highest, then bisects; each line's latest patch is used |
+| `nohttp-model-namespace` (scoped fix) | the NoHttp Checkstyle check rejects the `http://maven.apache.org/POM/4.1.0` namespace | adds `<property name="allowlist" value="^http://maven\.apache\.org/POM/4\.1\.0.*"/>` to each `NoHttpCheck` module without an inline allowlist in the project's Checkstyle file (`configLocation` of a plugin depending on `io.spring.nohttp`). It is the 4.1.0 counterpart of NoHttp's built-in 4.0.0 entry; the property adds to the built-in list (S46) |
+| `plugin-version-search` | any plugin that fails or warns under Maven 4, including issues of the plugin validation report (e.g. Plexus `@Component`, S43) | candidates from `maven-metadata.xml`. The search tries the lowest newer release line first, then the highest, then bisects; each line's latest patch is used |
 
 How a problem is attributed to the migration:
 - The problem must not appear in the Maven 3 baseline. Matching is by key, or by message similarity of at least 0.6
-  for warnings and failures.
+  for warnings and failures. The baseline log is parsed with the plugin prefixes of the trial build's effective POM
+  (completed by the baseline's own), so warnings of plugins outside `org.apache.maven.plugins` match even when the
+  baseline produced no effective POM (without `--verify`).
+- All builds run with `-Dmaven.plugin.validation=VERBOSE` (before the user's `--build-args`, which can override it),
+  because the default level hides the EXTERNAL issues Maven 4 adds (S44). Each issue of the end-of-build report is a
+  warning of the plugin it is listed under.
+- Compiler and test output is not a Maven warning. This includes `[WARNING] [stderr] …` lines inside a surefire or
+  failsafe execution: Maven 4 logs everything written to `System.err` with that prefix (S49), so the stderr of the
+  forked test JVM, which Maven 3 printed without a level, would otherwise count as a plugin warning.
 - A problem is not counted as caused by the migration if it appears only because the build now gets further.
 - Bytecode levels of the produced classes are compared with the baseline, so a silently changed target is detected.
+- A problem that is still reported while a candidate is being tried stays with the fix target of that candidate, so
+  the attempt fails. (When the newest version is tried, the fix rule has no further candidate for the problem; it
+  used to move to a new target, and the attempt counted as a fix.)
+
+`--verify` compares the effective POMs after replacing each build's scratch directory with `${project.basedir}`, so
+absolute paths in plugin configurations do not show up as differences. The `central` repository that only the Maven 3
+effective POM lists is *expected*: rc-7's super POMs declare no repositories, Maven 3.9's declares `central` (S16, S48).
 
 <a id="5-coverage-matrix"></a>
 ## 5. Coverage matrix: every Maven 4 change and feature
@@ -193,6 +209,7 @@ features without a project construct to replace, see assumption A1.
 | Resolver 2 / `PathConflictResolver` default | automatic | can change dependency resolution; the trial builds and `--verify` (dependency comparison) show the effects | S3, S20 |
 | `installAtEnd`/`deployAtEnd` default true | not applicable to rc-7 | the claim holds only for the 4.x install/deploy plugins; rc-7 binds 3.2.0 (flagged) | S25, S26 |
 | Plugins and extensions incompatible with Maven 4 | applied | `known-plugin-minimums`, `inherited-plugin-minimums`, `os-detector-to-nisse`, fix rules | S13 |
+| Plugin validation: Plexus `@Component` requirements reported as EXTERNAL issue (new since 3.10.0/4; shown only with `maven.plugin.validation=VERBOSE`) | applied on warning | trial builds request the report; `plugin-version-search` picks the lowest release line without the issue; plugins with no such release are reported as unresolved | S43, S44, S45, S47 |
 | Wrapper for Maven 4 | applied | `maven-wrapper` | S7, S11 |
 | `requireMavenVersion` excluding 4 | applied | `enforcer-require-maven` | S7 |
 | Removal of JDK Nashorn (via Java 17) | applied on failure | `antrun-nashorn` | S13 |
@@ -238,11 +255,14 @@ Versions chosen by the fix loop for a particular project appear in its summary, 
 | profile `<subprojects>` | consumer POM cannot be downgraded | kept as `<modules>` (E6) |
 | `bom` packaging with an in-reactor import | Maven 4 warns about importing a BOM from the same reactor | reported as unresolved; Maven offers no alternative |
 | removal of encoding properties | a parent outside the project may define another encoding | removed only when every inherited value is UTF-8 |
+| model 4.1.0 namespace + NoHttp Checkstyle check scanning POMs | NoHttp rejects `http://maven.apache.org/POM/4.1.0` (its built-in allowlist covers only 4.0.0, S46); Maven 4 accepts no `https://` namespace | `nohttp-model-namespace` adds the 4.1.0 allowlist pattern to the project's Checkstyle file. A `NoHttpCheck` with an inline `allowlist`/`whitelist`, or a configuration outside the project, is not edited; the failure is then reported as unresolved |
 
 ## 8. Cases not handled
 
 - Plugins whose failure under Maven 4 is not fixed by any release (all candidates fail): reported as unresolved with
-  all attempts.
+  all attempts. The same holds for plugin validation issues such as Plexus `@Component` requirements when no release
+  is free of them (e.g. maven-checkstyle-plugin 3.6.0 and git-commit-id-maven-plugin 10.0.1, the latest releases on
+  2026-11-19, S47).
 - Builds that need external services, credentials not in `settings.xml`, or interactive input: their failures also
   occur in the baseline and are reported as pre-existing.
 - Parent POMs outside the project directory that would need changes. They are never written; their plugins are

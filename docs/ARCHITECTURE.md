@@ -133,7 +133,8 @@ Every file in the state carries a `FileScope`:
 - `ALWAYS`: POMs, `.mvn/**` and the wrapper scripts, which `ProjectLoader` loads.
 - `FIX_ONLY`: any other file, which a rule must load explicitly through `ctx.view()`.
 
-By convention, only `SCOPED_FIX` rules (currently `ci-build-environment`) load `FIX_ONLY` files. The engine does not
+By convention, only `SCOPED_FIX` rules (currently `ci-build-environment` and `nohttp-model-namespace`) load `FIX_ONLY`
+files. The engine does not
 enforce this, so reviewers check it. This is listed under pitfalls in AGENTS.md.
 
 ## 5. How to add, change or remove a rule

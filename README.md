@@ -107,7 +107,7 @@ Running the script a second time on a migrated project makes no changes. The scr
 4. **Fix loop:**
    - Build the migrated state with Maven 4 through its wrapper, in scratch copies, with goals up to `verify`.
    - Turn the log into problems and separate the pre-existing ones out.
-   - Ask the six fix rules for candidates, such as plugin versions from `maven-metadata.xml` (lowest first), extension
+   - Ask the seven fix rules for candidates, such as plugin versions from `maven-metadata.xml` (lowest first), extension
      versions, or resource or manifest fixes.
    - Try at most 5 candidates per problem. Independent problems are fixed in the same trial build, and failed attempts
      are reverted.
@@ -183,6 +183,14 @@ deliberately not applied and the reason for each.
   `targetVersion`. The issue is reported as unresolved (exit code 1); the build itself succeeds.
 - **In-reactor BOM import:** importing a BOM that is built in the same reactor makes Maven 4 warn. Maven offers no
   alternative, so the warning is reported as unresolved.
+- **NoHttp Checkstyle check:** NoHttp rejects the `http://` namespace of model 4.1.0. The script adds the 4.1.0
+  allowlist pattern to the project's NoHttp Checkstyle file (`nohttp-model-namespace`), but not when the
+  `NoHttpCheck` already has an inline `allowlist`, or when the configuration is not a project file; the failure is
+  then reported as unresolved.
+- **Plexus `@Component` plugins:** Maven 4 reports plugins that use Plexus Component requirements as a plugin
+  validation issue (visible with `-Dmaven.plugin.validation=VERBOSE`, which trial builds use). Plugins are upgraded
+  to the lowest release without it; where no release exists (on 2026-11-19 for example maven-checkstyle-plugin 3.6.0
+  and git-commit-id-maven-plugin 10.0.1), the warning is reported as unresolved.
 - **Profile `<modules>`** stay `<modules>`, because rc-7 cannot write consumer POMs with profile `<subprojects>`
   (REPORT.md).
 - **Properties that are never defined** are not commented or removed, because they may come from the command line or
