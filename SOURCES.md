@@ -21,6 +21,7 @@ Rule comments in `migrate.java` and the *Source* column of `REPORT.md` refer to 
 | D12 | Maven Compiler Plugin 4.x — https://maven.apache.org/plugins/maven-compiler-plugin-4.x/ and the plugin descriptor (`META-INF/maven/plugin.xml`) of maven-compiler-plugin 4.0.0-beta-5 and 3.16.0 | `<sources>` support, deprecated/removed parameters (`annotationProcessorPaths`, `compilerArgument`, `compilerArguments`, `compilerVersion`, `forceJavacCompilerUse`, `forceLegacyJavacApi`, `useIncrementalCompilation` → `incrementalCompilation` mapping), removed `source`/`target` default (4.0.0-beta-2), 3.x defaults (1.8 since 3.11.0) |
 | D13 | ASF distribution checksums — https://archive.apache.org/dist/maven/maven-4/4.0.0-rc-7/binaries/apache-maven-4.0.0-rc-7-bin.zip.sha512 | Verifying the SHA-256 written into `maven-wrapper.properties` (computed from the archive, matched against the official SHA-512) |
 | D14 | JEP 182: Policy for Retiring javac -source and -target Options — https://openjdk.org/jeps/182 | Retired Java levels → toolchains |
+| D15 | Maven Model Builder 4.0.0-rc-7, "Model Interpolation" — https://maven.apache.org/ref/4.0.0-rc-7/compat/maven-model-builder/ | `project.basedir`; `pom.basedir` and `basedir` marked "(deprecated)"; `${basedir}` in file-based profile activation "is not deprecated in this context" (rule `legacy-expressions`) |
 
 ## Maven 4.0.0-rc-7 source code
 
@@ -47,6 +48,7 @@ https://archive.apache.org/dist/maven/maven-4/4.0.0-rc-7/source/apache-maven-4.0
 |---|---|---|
 | A1 | `org.apache:apache:33` parent POM (Maven Central) | Real-world external parent defining `maven.compiler.source/target/release` (experiment X13) |
 | A2 | Apache Maven 3.9.6 and 4.0.0-rc-7 binary distributions (`mvn -h`) | Comparing CLI options; building fixtures before/after migration |
+| A3 | nohttp-checkstyle README — https://github.com/spring-io/nohttp/blob/main/nohttp-checkstyle/README.adoc; `io.spring.nohttp:nohttp:0.0.11` (latest release, Jan 2023): `io/spring/nohttp/allowlist.txt` and `NoHttpCheck.class` (`javap`) | NoHttpCheck's `allowlist` property (regexes separated by `&#10;`) is added to the built-in allowlist; the built-in list contains `^http://maven\.apache\.org/POM/4\.0\.0.*` but no 4.1.0 entry (rule `nohttp-pom-namespace`) |
 
 ## Experiments
 
@@ -72,3 +74,4 @@ marked "verified" in `migrate.java` rely on these results.
 | X15 | Maven 3.9.6: a child's `maven.compiler.source/target` 1.8 is ignored when the parent sets `maven.compiler.release` 11 (class file version 55). |
 | X16 | `<condition>` has no `null` literal ("Unknown variable: null") and no method calls; conditions also read POM properties. |
 | X17 | End-to-end: six fixture projects (multi-module with BOM/profiles/Lombok, CI-friendly with flatten plugin, external parent with custom directories, Java level overrides, plain single module, CRLF/tab/ISO-8859-1 "kitchen sink") build with Maven 3.9.6, migrate, re-run unchanged (idempotent), are untouched by `--dry-run`, and build with rc-7 (`clean install`) without Maven warnings. |
+| X18 | spring-petclinic (Spring Boot 4.1.0 parent, `maven-checkstyle-plugin` 3.6.0 with nohttp-checkstyle 0.0.11 scanning `${basedir}/**/*`, Maven 4.0.0-rc-7 on OpenJDK 25): after the switch to the 4.1.0 namespace the nohttp check fails on `pom.xml` (`xmlns` and `xsi:schemaLocation`) and on the `REPORT.md` written into the project. With the `allowlist` pattern `^http://maven\.apache\.org/POM/4\.1\.0.*` on the NoHttpCheck module and `http&#58;//` in the report, `mvn clean verify` succeeds (61 tests, as with Maven 3.9.16). |

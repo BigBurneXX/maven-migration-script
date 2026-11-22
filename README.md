@@ -57,14 +57,15 @@ existing `REPORT.md` untouched).
 
 ## What it changes
 
-41 rules run in a fixed order (see the registry in `migrate.java`, section 3). In short:
+42 rules run in a fixed order (see the registry in `migrate.java`, section 3). In short:
 
 - **`.mvn` configuration:** Maven Wrapper → rc-7 (URL and checksum); `.mvn/maven.config` options removed or renamed
   in Maven 4 (`--debug`→`--verbose`, `-gs`→`-is`, `-gt`→`-it`, `-cpu`/`-npu`/`-up`/`-npr`/`-llr` dropped); `-D`
   user properties → `.mvn/maven-user.properties`; deprecated `.mvn/maven.properties` merged into it;
   incompatible core extensions (os-maven-plugin → Nisse, Develocity removed).
 - **Maven 4 compatibility fixes:** duplicate elements/dependencies/plugins, invalid `combine.*` attributes,
-  `${pom.*}`/`${version}`/`${session.executionRootDirectory}`/`${maven.multiModuleProjectDirectory}`,
+  `${pom.*}`/`${version}`/`${basedir}` (→ `${project.basedir}`, except in `<activation><file>`)/
+  `${session.executionRootDirectory}`/`${maven.multiModuleProjectDirectory}`,
   root-directory plugin workarounds → `${project.rootDirectory}`, wrong parent `relativePath`, `http://`
   repositories, `pre-*`/`post-*` phases → `before:`/`after:`, enforcer ranges excluding Maven 4, deprecated model
   elements, binary files in filtered resources, invalid `Automatic-Module-Name`, Nashorn for antrun JavaScript.
@@ -76,6 +77,10 @@ existing `REPORT.md` untouched).
   `<sources><source><targetVersion>`, source/test/script directories and resources → `<sources>`, `bom`
   packaging, `<activation><packaging>`, parent/groupId/version/dependency inference, removal of redundant
   managed dependencies and subproject lists, inferred `modelVersion`.
+- **Build checks that see the new namespace:** when `maven-checkstyle-plugin` runs the nohttp `NoHttpCheck`
+  (whose built-in allowlist knows only the 4.0.0 POM namespace), the pattern
+  `^http://maven\.apache\.org/POM/4\.1\.0.*` is added to that check's `allowlist` property, in a Checkstyle
+  config file inside the project (`configLocation`) or in inline `<checkstyleRules>`.
 - **Advisories** (report only): constructs that need a human decision (system scope, LATEST/RELEASE, BOM imported
   from the same build, property expressions in subproject paths, …).
 
@@ -84,7 +89,8 @@ existing `REPORT.md` untouched).
 - Modified files, written atomically (staged next to the target, then moved), only inside `<project-dir>`.
 - `<project-dir>/REPORT.md`: summary per rule, every change per file (rule, what, why, source), advisories that
   need manual follow-up, and the rules that found nothing to change. In `--dry-run` the same report goes to
-  stdout.
+  stdout. `http://` in table cells is written as `http&#58;//` (renders identically) so that URL scanners the
+  project's own build runs over all files, such as nohttp, do not flag the report.
 
 ## Language decision
 
@@ -123,14 +129,21 @@ existing `REPORT.md` untouched).
   inherited list, `<sources>` merge it) or when a profile declares them (profiles have no `<sources>`).
 - **Subproject discovery:** removing a `<subprojects>` list makes the build order of subprojects *without*
   dependencies on each other follow the directory listing.
-- **Java level:** when nothing declares a level and the build has no external parent, the former compiler 3.x
-  default (Java 8) is made explicit. With an external parent the parent's level is kept as is.
+- **Java level:** when a subproject that has Java source directories declares no level (neither itself nor
+  through its parents in the build), the former compiler 3.x default (Java 8) is made explicit in that
+  subproject's inheritance root — not in an aggregator it does not inherit from. Subprojects without
+  `src/main/java`/`src/test/java` (or a declared source directory) and `pom`/`bom` projects do not trigger it.
+  With an external parent the parent's level is kept as is (decided per inheritance root).
 - Property resolution is simplified (project properties, `.mvn` user properties, `project.*`; no profiles,
   settings or environment).
 - Only the project directory is changed: `settings.xml`, `toolchains.xml`, CI pipelines, `MAVEN_OPTS` and the
   `mvnw` scripts themselves are not modified. Report plugins under `<reporting>` are not upgraded.
 - POMs that cannot be round-tripped byte-for-byte (unusual encodings) are refused, not edited. A comment directly
   above a removed element stays in place.
+- **nohttp:** only Checkstyle configs that are files inside the project (or inline `<checkstyleRules>`) are
+  edited; a config loaded from the class path or a URL, or one configured in an external parent, gets an
+  advisory (class path/URL) or is not seen (external parent). Other URL scanners (e.g. the nohttp Gradle
+  plugin or CLI) are not handled.
 - The written files are each replaced atomically, but the set of files is not one transaction.
 
 ## Files

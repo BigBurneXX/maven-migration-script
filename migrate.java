@@ -119,6 +119,8 @@ final class Migrate {
         static final String COMPILER4 = "https://maven.apache.org/plugins/maven-compiler-plugin-4.x/";
         static final String CONFIGURE = "https://maven.apache.org/configure.html";
         static final String WRAPPER = "https://maven.apache.org/tools/wrapper/";
+        static final String MODEL_BUILDER = "https://maven.apache.org/ref/4.0.0-rc-7/compat/maven-model-builder/";
+        static final String NOHTTP = "https://github.com/spring-io/nohttp/blob/main/nohttp-checkstyle/README.adoc";
         static final String EXPERIMENT = "SOURCES.md#experiments (verified with Maven 4.0.0-rc-7)";
 
         private Src() {}
@@ -162,6 +164,7 @@ final class Migrate {
                 new FlattenPluginCiFriendlyRule(),
                 // --- POM model 4.1.0 features ---
                 new ModelVersionRule(),                    // first 4.1.0 rule: everything below assumes 4.1.0
+                new NoHttpPomNamespaceRule(),              // after ModelVersionRule (reads the new namespace)
                 new RootAttributeRule(),
                 new ModulesToSubprojectsRule(),
                 new CompilerTargetToSourcesRule(),
@@ -550,6 +553,8 @@ final class Migrate {
         //         multiModuleProjectDirectory); mvnup CompatibilityFixStrategy.fixDeprecatedPropertyExpressions and
         //         fixUnsupportedRepositoryExpressions. Verified: rc-7 leaves ${pom.version},
         //         ${session.executionRootDirectory} and ${executionRootDirectory} uninterpolated.
+        //         Model builder "Model Interpolation" (rc-7): "project.basedir / pom.basedir (deprecated) / basedir
+        //         (deprecated)"; in file-based profile activation ${basedir} "is not deprecated in this context".
         private static final Pattern POM_PREFIX = Pattern.compile("\\$\\{pom\\.");
         private static final Map<String, String> SIMPLE = orderedMap(
                 "${session.executionRootDirectory}", "${session.topDirectory}",
@@ -561,8 +566,10 @@ final class Migrate {
         LegacyExpressionsRule() {
             super("legacy-expressions", "Replace removed/deprecated expressions",
                     "Maven 4 no longer interpolates ${pom.*}, removed executionRootDirectory/multiModuleProjectDirectory"
-                            + " and deprecates the unprefixed ${version}/${groupId}/${artifactId}.",
-                    Src.WHATS_NEW, Src.MIGRATION, Src.MVNUP_SRC + "CompatibilityFixStrategy.java", Src.EXPERIMENT);
+                            + " and deprecates the unprefixed ${version}/${groupId}/${artifactId} and ${basedir}"
+                            + " (use ${project.basedir}).",
+                    Src.WHATS_NEW, Src.MIGRATION, Src.MVNUP_SRC + "CompatibilityFixStrategy.java", Src.MODEL_BUILDER,
+                    Src.EXPERIMENT);
         }
 
         @Override
@@ -575,9 +582,11 @@ final class Migrate {
             }
             for (Pom pom : ctx.poms()) {
                 for (XElement e : pom.root().descendants().toList()) {
+                    // ${basedir} stays valid (not deprecated) in file-based profile activation.
+                    boolean basedir = !e.path().contains("/activation/file");
                     for (String attr : e.attrNames()) { // e.g. <echo message="${pom.version}"/> in plugin config
                         String before = e.attr(attr);
-                        String after = rewrite(before, userDefined);
+                        String after = rewrite(before, userDefined, basedir);
                         if (!after.equals(before)) {
                             e.setAttr(attr, after);
                             ctx.change(pom, e.path() + "/@" + attr + ": " + before + " -> " + after);
@@ -587,7 +596,7 @@ final class Migrate {
                         continue;
                     }
                     String before = e.text();
-                    String after = rewrite(before, userDefined);
+                    String after = rewrite(before, userDefined, basedir);
                     if ("url".equals(e.name()) && e.parent() != null
                             && Set.of("repository", "pluginRepository", "snapshotRepository")
                                     .contains(e.parent().name())) {
@@ -601,9 +610,12 @@ final class Migrate {
             }
         }
 
-        private static String rewrite(String value, Set<String> userDefined) {
+        private static String rewrite(String value, Set<String> userDefined, boolean basedir) {
             if (!value.contains("${")) {
                 return value;
+            }
+            if (basedir && !userDefined.contains("basedir")) { // a property named "basedir" would take precedence
+                value = value.replace("${basedir}", "${project.basedir}");
             }
             String after = POM_PREFIX.matcher(value).replaceAll(Matcher.quoteReplacement("${project."));
             for (Map.Entry<String, String> s : SIMPLE.entrySet()) {
@@ -1648,6 +1660,158 @@ final class Migrate {
         }
     }
 
+    /**
+     * Lets the nohttp Checkstyle check (io.spring.nohttp) accept the 4.1.0 POM namespace. Its built-in allowlist
+     * contains {@code ^http://maven\.apache\.org/POM/4\.0\.0.*} but no 4.1.0 entry, so after the namespace switch
+     * every POM fails a nohttp check that scans POMs.
+     */
+    static final class NoHttpPomNamespaceRule extends Rule {
+        // Source: nohttp-checkstyle README (NoHttpCheck property "allowlist": regexes separated by &#10;, in
+        //         addition to the default allowlist); allowlist.txt of io.spring.nohttp:nohttp 0.0.11 (latest
+        //         release) has only the 4.0.0 namespace; verified with Maven 4.0.0-rc-7 (SOURCES.md X18).
+        static final String PATTERN = "^" + Target.NAMESPACE.replace(".", "\\.") + ".*";
+
+        NoHttpPomNamespaceRule() {
+            super("nohttp-pom-namespace", "nohttp check accepts the POM " + Target.MODEL_VERSION + " namespace",
+                    "nohttp's built-in allowlist accepts the POM 4.0.0 namespace but not "
+                            + Target.NAMESPACE + "; without this the nohttp check fails on every migrated POM.",
+                    Src.NOHTTP, Src.EXPERIMENT);
+        }
+
+        @Override
+        void apply(Ctx ctx) {
+            if (ctx.poms().stream().noneMatch(p -> Target.NAMESPACE.equals(p.root().attr("xmlns")))) {
+                return;
+            }
+            Set<String> seen = new HashSet<>();
+            for (Pom pom : ctx.poms()) {
+                for (XElement plugin : Poms.plugins(pom, Target.PLUGINS_GROUP, "maven-checkstyle-plugin")) {
+                    for (XElement conf : Poms.configurations(plugin)) {
+                        XElement inline = conf.child("checkstyleRules");
+                        if (inline != null && allow(inline)) {
+                            ctx.change(pom, "NoHttpCheck in inline <checkstyleRules>: added allowlist pattern "
+                                    + PATTERN);
+                        }
+                        String location = conf.childText("configLocation");
+                        if (location == null || location.isEmpty()) {
+                            continue;
+                        }
+                        String rel = projectFile(ctx, pom, location);
+                        if (rel == null) {
+                            if (usesNoHttp(plugin)) {
+                                ctx.advise(pom, "Checkstyle config '" + location + "' (nohttp) is not a file in"
+                                        + " the project; add the allowlist pattern " + PATTERN + " to its"
+                                        + " NoHttpCheck module if the check flags migrated POMs.");
+                            }
+                            continue;
+                        }
+                        if (!seen.add(rel)) {
+                            continue;
+                        }
+                        TextFile file = ctx.project().text(rel);
+                        XmlDoc doc;
+                        try {
+                            doc = XmlDoc.parse(file.content(), rel);
+                        } catch (MigrationException e) {
+                            if (usesNoHttp(plugin)) {
+                                ctx.advise(rel, "Cannot edit this Checkstyle config (" + e.getMessage() + "); add"
+                                        + " the allowlist pattern " + PATTERN + " to its NoHttpCheck module.");
+                            }
+                            continue;
+                        }
+                        if (allow(doc.root())) {
+                            file.set(doc.serialize());
+                            ctx.change(rel, "NoHttpCheck: added allowlist pattern " + PATTERN);
+                        }
+                    }
+                }
+            }
+        }
+
+        /** Adds the pattern to every NoHttpCheck module below scope that does not allow it yet. */
+        private static boolean allow(XElement scope) {
+            boolean changed = false;
+            List<XElement> modules = scope.descendants()
+                    .filter(e -> "module".equals(e.name()) && isNoHttp(e.attr("name"))).toList();
+            for (XElement module : modules) {
+                XElement prop = module.elements("property").stream()
+                        .filter(p -> "allowlist".equals(p.attr("name"))).findFirst().orElse(null);
+                if (prop == null) {
+                    prop = module.add("property", "");
+                    prop.setAttr("name", "allowlist");
+                    prop.setAttr("value", PATTERN);
+                    changed = true;
+                } else {
+                    String value = prop.attr("value");
+                    if (value == null || covers(value)) {
+                        continue; // no value attribute: unusual form, leave it alone
+                    }
+                    prop.setAttr("value", value.isBlank() ? PATTERN : value + "\n" + PATTERN);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        private static boolean isNoHttp(String moduleName) {
+            return moduleName != null && (moduleName.equals("NoHttp") || moduleName.equals("NoHttpCheck")
+                    || moduleName.endsWith(".NoHttpCheck"));
+        }
+
+        /** Whether one of the allowlist regexes (one per line, // comments) already accepts the namespace. */
+        private static boolean covers(String allowlist) {
+            for (String line : allowlist.split("\\R")) {
+                String regex = line.trim();
+                if (regex.isEmpty() || regex.startsWith("//")) {
+                    continue;
+                }
+                try {
+                    if (Pattern.compile(regex).matcher(Target.NAMESPACE).matches()) {
+                        return true;
+                    }
+                } catch (java.util.regex.PatternSyntaxException e) {
+                    // not a valid regex: nohttp would reject it too; keep looking
+                }
+            }
+            return false;
+        }
+
+        private static boolean usesNoHttp(XElement plugin) {
+            XElement deps = plugin.child("dependencies");
+            return deps != null && deps.elements("dependency").stream()
+                    .anyMatch(d -> "io.spring.nohttp".equals(d.childText("groupId")));
+        }
+
+        /** configLocation as a project-relative path of an existing file inside the project, else null. */
+        private static String projectFile(Ctx ctx, Pom pom, String location) {
+            Path root = ctx.project().root();
+            String v = location.trim();
+            Path base = pom.dir();
+            boolean prefixed = false;
+            for (String prefix : List.of("${basedir}", "${project.basedir}", "${project.rootDirectory}",
+                    "${session.rootDirectory}")) {
+                if (!prefixed && v.startsWith(prefix)) {
+                    v = v.substring(prefix.length()).replaceFirst("^[/\\\\]+", "");
+                    base = prefix.contains("rootDirectory") ? root : pom.dir();
+                    prefixed = true;
+                }
+            }
+            v = pom.resolve(v);
+            if (v.isEmpty() || v.contains("${") || v.matches("^[A-Za-z][A-Za-z0-9+.-]+:.*")) {
+                return null; // unresolved expression or URL / classpath: resource
+            }
+            try {
+                Path p = base.resolve(v).normalize();
+                if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) || !Writer.inside(root, p)) {
+                    return null;
+                }
+                return root.relativize(p.toAbsolutePath().normalize()).toString().replace('\\', '/');
+            } catch (java.nio.file.InvalidPathException e) {
+                return null;
+            }
+        }
+    }
+
     /** Marks the top-level POM as the project root. */
     static final class RootAttributeRule extends Rule {
         // Source: migration guide "Define project's root directory" ("highly recommended"); What's new "Declaring
@@ -1709,8 +1873,6 @@ final class Migrate {
 
         @Override
         void apply(Ctx ctx) {
-            Pom top = ctx.project().top();
-            boolean externalParent = top.root().child("parent") != null && top.parent() == null;
             Map<Pom, JavaLevel> levels = new LinkedHashMap<>();
             for (Pom pom : ctx.poms()) {
                 JavaLevel level = JavaLevel.detect(ctx, pom);
@@ -1718,13 +1880,19 @@ final class Migrate {
                     levels.put(pom, level);
                 }
             }
-            if (!externalParent && !levels.containsKey(top) && !hasOwnTargetVersion(top)
-                    && needsImplicitDefault(ctx, levels)) {
-                // compiler 3.11+ compiled with -source/-target 1.8 when nothing was declared; compiler 4.x has no
-                // default and would target the running JDK, so the old effective level is made explicit.
-                Map<Pom, JavaLevel> withDefault = new LinkedHashMap<>();
-                withDefault.put(top, new JavaLevel("8", null, "implicit default of maven-compiler-plugin 3.11+",
-                        List.of()));
+            // compiler 3.11+ compiled with -source/-target 1.8 when nothing was declared; compiler 4.x has no
+            // default and would target the running JDK, so the old effective level is made explicit. It goes to
+            // the inheritance root of the subprojects that need it (not to an aggregator they do not inherit from),
+            // and only where that root has no external parent (whose level the subprojects already inherit).
+            Map<Pom, JavaLevel> withDefault = new LinkedHashMap<>();
+            for (Pom root : ctx.project().inheritanceRoots()) {
+                if (!hasExternalParent(root) && !levels.containsKey(root) && !hasOwnTargetVersion(root)
+                        && needsImplicitDefault(ctx, root, levels)) {
+                    withDefault.put(root, new JavaLevel("8", null, "implicit default of maven-compiler-plugin 3.11+",
+                            List.of()));
+                }
+            }
+            if (!withDefault.isEmpty()) {
                 withDefault.putAll(levels);
                 levels = withDefault;
             }
@@ -1733,7 +1901,9 @@ final class Migrate {
                 Pom pom = e.getKey();
                 JavaLevel level = e.getValue();
                 if (level.value() != null) {
-                    migrateMain(ctx, pom, level, levels, referenced, externalParent);
+                    List<Pom> chain = new ArrayList<>(pom.ancestors());
+                    Pom inheritanceRoot = chain.isEmpty() ? pom : chain.get(chain.size() - 1);
+                    migrateMain(ctx, pom, level, levels, referenced, hasExternalParent(inheritanceRoot));
                 } else if (level.testValue() == null) {
                     level.removeDeclarations(referenced, Set.of());
                     ctx.change(pom, "removed " + level.origin(), "Compiler plugin 3.x ignored source/target when a"
@@ -1793,10 +1963,18 @@ final class Migrate {
                     .anyMatch(s -> Poms.matchesSource(s, "main", "java") && s.child("targetVersion") != null);
         }
 
-        /** True if some compiled (non pom/bom) project has no Java level in its own or inherited declaration. */
-        private static boolean needsImplicitDefault(Ctx ctx, Map<Pom, JavaLevel> levels) {
-            for (Pom pom : ctx.poms()) {
-                if (Set.of("pom", "bom").contains(pom.packaging())) {
+        /** True if an inheritance root (inside the build) declares a parent, i.e. the parent is external. */
+        private static boolean hasExternalParent(Pom root) {
+            return root.parent() == null && root.root().child("parent") != null;
+        }
+
+        /**
+         * True if some project inheriting from {@code root} (or root itself) compiles Java sources and has no Java
+         * level in its own or inherited declaration.
+         */
+        private static boolean needsImplicitDefault(Ctx ctx, Pom root, Map<Pom, JavaLevel> levels) {
+            for (Pom pom : ctx.project().subtree(root)) {
+                if (Set.of("pom", "bom").contains(pom.packaging()) || !mayHaveJavaSources(pom)) {
                     continue;
                 }
                 List<Pom> chain = new ArrayList<>(pom.ancestors());
@@ -1807,6 +1985,21 @@ final class Migrate {
                 }
             }
             return false;
+        }
+
+        /**
+         * False only if the project certainly compiles no Java: its main and test source directories (declared or
+         * default) do not exist and it declares no {@code <sources>}. Unresolvable paths count as Java sources.
+         */
+        private static boolean mayHaveJavaSources(Pom pom) {
+            XElement build = pom.root().child("build");
+            if (build != null && build.child("sources") != null) {
+                return true;
+            }
+            String main = build == null ? null : build.childText("sourceDirectory");
+            String test = build == null ? null : build.childText("testSourceDirectory");
+            return Stream.of(main == null ? "src/main/java" : main.trim(), test == null ? "src/test/java" : test.trim())
+                    .anyMatch(d -> d.contains("${") || Files.isDirectory(pom.dir().resolve(d)));
         }
 
         private static Set<String> referencedLevelProperties(Ctx ctx) {
@@ -2884,8 +3077,13 @@ final class Migrate {
             return sb.toString();
         }
 
+        /**
+         * Table cell text. "http://" is written as "http&#58;//": rendered Markdown shows the same text, but the
+         * raw REPORT.md (which lives in the project) does not trip URL scanners such as nohttp that the
+         * project's own build may run over all files.
+         */
         private static String cell(String s) {
-            return s.replace("|", "\\|").replace("\r", "").replace("\n", " ");
+            return s.replace("|", "\\|").replace("\r", "").replace("\n", " ").replace("http://", "http&#58;//");
         }
     }
 
@@ -3922,14 +4120,18 @@ final class Migrate {
         }
 
         void setAttr(String attrName, String value) {
+            // Line breaks and tabs are written as character references: XML attribute-value normalization
+            // would turn literal ones into spaces.
+            String raw = XmlParser.escape(value).replace("\"", "&quot;").replace("\r", "&#13;")
+                    .replace("\n", "&#10;").replace("\t", "&#9;");
             for (XAttr a : attrs) {
                 if (a.name.equals(attrName)) {
-                    a.rawValue = XmlParser.escape(value).replace("\"", "&quot;");
+                    a.rawValue = raw;
                     dirty = true;
                     return;
                 }
             }
-            attrs.add(new XAttr(" ", attrName, "=", '"', XmlParser.escape(value).replace("\"", "&quot;")));
+            attrs.add(new XAttr(" ", attrName, "=", '"', raw));
             dirty = true;
         }
 

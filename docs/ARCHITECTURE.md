@@ -92,9 +92,9 @@ What a rule can use:
 | Coordinates/properties | `pom.artifactId()`, `pom.groupIdRaw()`, `pom.versionRaw()`, `pom.packaging()`, `pom.property(name)`, `pom.resolve("${…}")` |
 | Navigation | `el.child("build", "plugins")`, `el.childText("version")`, `el.elements("plugin")`, `el.descendants()`, `el.attr(name)`, `el.attrNames()` |
 | Typical POM places | `Poms.modelContainers(pom)` (project + profiles), `Poms.builds`, `Poms.plugins(pom[, g, a])`, `Poms.pluginsIn(build)`, `Poms.configurations(plugin)`, `Poms.dependencyLists(pom, includeManagement)`, `Poms.profiles` |
-| Editing | `el.setText(v)`, `el.rename(n)`, `el.remove()`, `el.add(name[, text])` (inserted at the schema position with detected indentation), `el.getOrAdd(name)`, `el.addAfter(sibling, name, text)`, `el.setAttr/removeAttr`, `el.collapseIfEmpty()` |
+| Editing | `el.setText(v)`, `el.rename(n)`, `el.remove()`, `el.add(name[, text])` (inserted at the schema position with detected indentation), `el.getOrAdd(name)`, `el.addAfter(sibling, name, text)`, `el.setAttr/removeAttr` (line breaks/tabs in values are written as `&#10;`/`&#13;`/`&#9;`), `el.collapseIfEmpty()` |
 | Edit helpers | `Poms.setValue(ctx, pom, el, value, what)` (follows `${property}` to its definition), `Poms.setProperty`, `Poms.findOrAddPlugin`, `Poms.mainSource(pom, scope, lang)`, `Poms.removeIfEmpty`, `Poms.removeIfBare`, `Poms.removeEmptyChain` |
-| Other files | `TextFile f = ctx.project().text(".mvn/maven.config")`; `f.exists()`, `f.lines()`, `f.setLines(..)`, `f.set(..)`, `f.delete()`; `Props.get/set/remove` for `.properties`; `MavenConfig.tokens(line)`; `XmlDoc.parse(text, name)` for XML files |
+| Other files | `TextFile f = ctx.project().text(".mvn/maven.config")` (any project-relative path, e.g. a Checkstyle config); `f.exists()`, `f.lines()`, `f.setLines(..)`, `f.set(..)`, `f.delete()`; `Props.get/set/remove` for `.properties`; `MavenConfig.tokens(line)`; `XmlDoc.parse(text, name)` for XML files |
 | Versions | `Versions.compare(a, b)`, `Versions.major(v)` |
 
 ## Ordering
@@ -105,7 +105,8 @@ registry name every ordering dependency, e.g.
 - `PluginUpgradesRule` → `Maven4NativePluginsRule` → `LockLifecyclePluginVersionsRule` (later rules must not
   re-pin what earlier ones set);
 - `RetiredSourceLevelToolchainRule` before `CompilerTargetToSourcesRule` (it reads the declared Java level);
-- `ModelVersionRule` is the first 4.1.0 rule; `ChildCoordinatesInferenceRule` before `ParentInferenceRule`;
+- `ModelVersionRule` is the first 4.1.0 rule, `NoHttpPomNamespaceRule` directly after it (it reads the new
+  namespace); `ChildCoordinatesInferenceRule` before `ParentInferenceRule`;
   `BomPackagingRule` before `ReactorManagedDependencyRule`; `ModelVersionInferenceRule` last.
 
 Place a new rule after the rules whose output it reads and before the rules that read its output.
