@@ -79,3 +79,50 @@ Every project `migrate.java` has been applied to. New entries are appended; exis
 - **Attempts:** 1 (first run after the change succeeded).
 - **Unresolved problems:** None.
 
+
+---
+
+## quarkus-super-heroes
+
+- **Date:** 2026-11-23
+- **Project:** quarkus-super-heroes (`io.quarkus.sample:super-heroes:1.0`), branch `migration/ai`. It is a `pom`
+  aggregator with 9 subprojects that have no parent: 7 Quarkus 3.36.3 services (Java and Kotlin, REST, gRPC,
+  Kafka/Avro, Hibernate Reactive/ORM, Quinoa/React UI), a Roq docs site and a JMeter load-test module. Every
+  subproject has its own `.mvn/wrapper` (Maven 3.9.15, or 3.9.6 for jmeter); the root wrapper uses 3.9.9. The CI
+  required check (`simple-build-test.yml`) builds each service with `cd <module> && ./mvnw clean verify`.
+- **Target / environment:** Maven 4.0.0-rc-7 (through the wrappers), POM model 4.1.0, OpenJDK 25 (the project
+  declares `maven.compiler.release` 25), Docker Desktop for the Quarkus Dev Services/Testcontainers.
+- **Result:** The script made 137 changes in 20 files, with 4 advisories (mapstruct processor transitive
+  dependencies; mapstruct-processor has none, and every module compiles). The changes: model 4.1.0 namespace and
+  inferred `modelVersion`, `root="true"` and `<subprojects>` on the aggregator, maven-compiler-plugin 4.0.0-beta-5
+  through the `compiler-plugin.version` property, install/deploy-plugin 4.0.0-beta-3, locked lifecycle plugins,
+  `<sources><source><targetVersion>`, Kotlin source directories moved to `<sources>`, mapstruct
+  `annotationProcessorPaths` → `processor` dependencies, `post-integration-test` → `after:integration-test`, and
+  all 10 wrappers set to rc-7.
+  - Root reactor `./mvnw clean verify`: 9 of 10 projects succeed, 430 tests, 0 failures, 0 errors, 3 skipped.
+  - CI-style `cd <module> && ./mvnw clean verify` for each subproject: all 7 services and the docs site succeed
+    with the same 430 tests.
+  - `scripts/jmeter` fails in both cases (see *Unresolved problems*).
+  - `--dry-run` modified no file, and a second run prints "Nothing to migrate". The files written into the
+    project are byte-identical to the validated copy.
+- **Script changed:** Yes.
+  - **`wrapper-distribution` also migrates subproject wrappers.** Before, the rule read only
+    `.mvn/wrapper/maven-wrapper.properties` in the project root. Run 1 left the 9 subproject wrappers on Maven 3.9.x.
+    The root reactor build was fine, but `cd rest-heroes && ./mvnw verify`, the command CI runs, failed on the
+    migrated POM with Maven 3.9.15 ("Malformed POM … Unrecognised tag: 'sources'", "'modelVersion' is missing").
+    The rule now also handles `<dir>/.mvn/wrapper/maven-wrapper.properties` for the directory of every POM in the
+    build, with the same URL/checksum logic, and it stays idempotent. It finds the directories from the discovered
+    POMs and does not scan the file system. The engine is unchanged.
+  - Docs updated: README (*What it changes*; new *Known limitations* entry saying a subproject's own
+    `.mvn/maven.config`/`maven.properties`/`extensions.xml` are not rewritten), SOURCES.md (experiment X19), and
+    the rule's `// Source:` comment and sources (`Src.EXPERIMENT`). The rule count stays 42. `javac --release 17
+    -Xlint:all -Werror` is clean.
+- **Attempts:** 2 (run 1: the root build passed but the subproject wrappers were not migrated; run 2 on a fresh
+  copy after the fix: all subproject builds pass).
+- **Unresolved problems:** None caused by the migration. One note: `scripts/jmeter` (jmeter-maven-plugin 3.8.0)
+  fails `verify` with "Failed requests: 240" (100 %). Its test plan sends HTTP requests to a running rest-fights on
+  `localhost:8082`, and nothing is listening there during a plain build. The unmigrated project fails the same way
+  with its own Maven 3.9.6 wrapper, and CI does not build this module. It needs the application running, so the
+  script cannot fix it. Maven 4 also logs "problems were encountered while building the effective model" warnings
+  for third-party dependency POMs (e.g. `io.smallrye.config:smallrye-config-common:3.17.2`); they do not come from
+  the project's POMs.

@@ -59,7 +59,9 @@ existing `REPORT.md` untouched).
 
 42 rules run in a fixed order (see the registry in `migrate.java`, section 3). In short:
 
-- **`.mvn` configuration:** Maven Wrapper → rc-7 (URL and checksum); `.mvn/maven.config` options removed or renamed
+- **`.mvn` configuration:** Maven Wrapper → rc-7 (URL and checksum), both the root wrapper and the wrappers of
+  subprojects in the build that can be built on their own (`<subproject>/.mvn/wrapper/maven-wrapper.properties`,
+  e.g. for CI jobs that run `cd module && ./mvnw verify`); `.mvn/maven.config` options removed or renamed
   in Maven 4 (`--debug`→`--verbose`, `-gs`→`-is`, `-gt`→`-it`, `-cpu`/`-npu`/`-up`/`-npr`/`-llr` dropped); `-D`
   user properties → `.mvn/maven-user.properties`; deprecated `.mvn/maven.properties` merged into it;
   incompatible core extensions (os-maven-plugin → Nisse, Develocity removed).
@@ -138,6 +140,9 @@ existing `REPORT.md` untouched).
   settings or environment).
 - Only the project directory is changed: `settings.xml`, `toolchains.xml`, CI pipelines, `MAVEN_OPTS` and the
   `mvnw` scripts themselves are not modified. Report plugins under `<reporting>` are not upgraded.
+- **Subproject `.mvn` directories:** only their `wrapper/maven-wrapper.properties` is migrated. A subproject's own
+  `.mvn/maven.config`, `.mvn/maven.properties` or `.mvn/extensions.xml` (used when it is built on its own) is
+  not rewritten; the rules for those files read the root `.mvn` only.
 - POMs that cannot be round-tripped byte-for-byte (unusual encodings) are refused, not edited. A comment directly
   above a removed element stays in place.
 - **nohttp:** only Checkstyle configs that are files inside the project (or inline `<checkstyleRules>`) are

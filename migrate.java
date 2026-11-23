@@ -188,25 +188,39 @@ final class Migrate {
 
     // ---------------------------------------------------------------- .mvn and wrapper configuration
 
-    /** Switches the Maven Wrapper distribution to the target Maven version. */
+    /** Switches the Maven Wrapper distribution (root and subproject wrappers) to the target Maven version. */
     static final class WrapperDistributionRule extends Rule {
         // Source: https://maven.apache.org/guides/mini/guide-migration-to-mvn4.html ("Install and use Maven 4":
-        //         maven-wrapper.properties) and https://maven.apache.org/tools/wrapper/ (distributionSha256Sum)
+        //         maven-wrapper.properties) and https://maven.apache.org/tools/wrapper/ (distributionSha256Sum);
+        //         SOURCES.md X19: a subproject wrapper left on Maven 3.9 cannot read the migrated 4.1.0 POM.
         private static final Pattern DIST = Pattern.compile(
                 "^(.*?/org/apache/maven/apache-maven/)[^/]+/apache-maven-[^/]+?-bin\\.(zip|tar\\.gz)$");
 
         WrapperDistributionRule() {
             super("wrapper-distribution", "Maven Wrapper downloads Maven " + Target.MAVEN,
                     "The migration guide names maven-wrapper.properties as a place that must point to Maven 4.",
-                    Src.MIGRATION, Src.WRAPPER);
+                    Src.MIGRATION, Src.WRAPPER, Src.EXPERIMENT);
         }
 
         @Override
         void apply(Ctx ctx) {
-            TextFile file = ctx.project().text(".mvn/wrapper/maven-wrapper.properties");
-            if (!file.exists()) {
-                return;
+            // The root wrapper plus the wrappers of subprojects that can also be built on their own
+            // (e.g. "cd module && ./mvnw verify"); those would otherwise still run Maven 3 on 4.1.0 POMs.
+            Set<String> dirs = new LinkedHashSet<>();
+            dirs.add("");
+            for (Pom pom : ctx.poms()) {
+                int slash = pom.rel().lastIndexOf('/');
+                dirs.add(slash < 0 ? "" : pom.rel().substring(0, slash + 1));
             }
+            for (String dir : dirs) {
+                TextFile file = ctx.project().text(dir + ".mvn/wrapper/maven-wrapper.properties");
+                if (file.exists()) {
+                    migrate(ctx, file);
+                }
+            }
+        }
+
+        private static void migrate(Ctx ctx, TextFile file) {
             String url = Props.get(file, "distributionUrl");
             if (url == null) {
                 return;
